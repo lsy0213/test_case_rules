@@ -1,0 +1,36 @@
+{
+  "problemId": "58",
+  "inputFormat": {
+    "type": "structured",
+    "variables": [
+      {
+        "name": "str",
+        "type": "string",
+        "range": {
+          "min": 1,
+          "max": 10000
+        },
+        "description": "一个字符串"
+      }
+    ],
+    "format": "{str}"
+  },
+  "testCaseRules": {
+    "totalCount": 6,
+    "strategies": [
+      {
+        "strategy": "random",
+        "count": 3
+      },
+      {
+        "strategy": "boundary",
+        "count": 2
+      },
+      {
+        "strategy": "error",
+        "count": 1
+      }
+    ]
+  },
+  "solutionLanguage": ""
+}

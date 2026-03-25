@@ -1,0 +1,39 @@
+{
+  "problemId": "72",
+  "inputFormat": {
+    "type": "structured",
+    "variables": [
+      {
+        "name": "arr",
+        "type": "array",
+        "elementType": "integer",
+        "length": "10",
+        "elementRange": {
+          "min": 1,
+          "max": 1000000
+        },
+        "description": "一行多个整数"
+      }
+    ],
+    "format": "{arr}",
+    "description": "一行多个整数，用空格隔开。"
+  },
+  "testCaseRules": {
+    "totalCount": 6,
+    "strategies": [
+      {
+        "strategy": "random",
+        "count": 3
+      },
+      {
+        "strategy": "boundary",
+        "count": 2
+      },
+      {
+        "strategy": "error",
+        "count": 1
+      }
+    ]
+  },
+  "solutionLanguage": ""
+}

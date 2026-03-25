@@ -1,0 +1,33 @@
+{
+  "problemId": "87",
+  "inputFormat": {
+    "type": "structured",
+    "description": "第一行为 ``$$n (0 < n < 20)$$``，表示班里的学生数目；\n\n接下来的 `n` 行，每行为每个学生的名字和他的成绩, 中间用单个空格隔开。名字只包含字母且长度不超过 `20`，成绩为一个不大于 `100` 的非负整数。\n\n#### 输出\n把成绩单按分数从高到低的顺序进行排序并输出，每行包含名字和分数两项，之间有一个空格。\n\n**输入样例**\n```\n4\nKitty 80\nHanmeimei 90\nJoey 92\nTim 28\n```\n**输出样例**\n```\nJoey 92\nHanmeimei 90 \nKitty 80\nTim 28\n```",
+    "expressionConstraints": [
+      {
+        "expression": "n >= 0 && n <= 20",
+        "description": "0 ≤ n ≤ 20"
+      }
+    ],
+    "variables": [],
+    "format": ""
+  },
+  "testCaseRules": {
+    "totalCount": 6,
+    "strategies": [
+      {
+        "strategy": "random",
+        "count": 3
+      },
+      {
+        "strategy": "boundary",
+        "count": 2
+      },
+      {
+        "strategy": "error",
+        "count": 1
+      }
+    ]
+  },
+  "solutionLanguage": ""
+}

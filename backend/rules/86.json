@@ -1,0 +1,27 @@
+{
+  "problemId": "86",
+  "inputFormat": {
+    "type": "structured",
+    "description": "一个单词，其中只可能出现小写字母，并且长度小于 `100`。",
+    "variables": [],
+    "format": ""
+  },
+  "testCaseRules": {
+    "totalCount": 6,
+    "strategies": [
+      {
+        "strategy": "random",
+        "count": 3
+      },
+      {
+        "strategy": "boundary",
+        "count": 2
+      },
+      {
+        "strategy": "error",
+        "count": 1
+      }
+    ]
+  },
+  "solutionLanguage": ""
+}

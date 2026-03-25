@@ -1,0 +1,37 @@
+{
+  "problemId": "68",
+  "inputFormat": {
+    "type": "structured",
+    "variables": [
+      {
+        "name": "n",
+        "type": "integer",
+        "range": {
+          "min": 0,
+          "max": 100
+        },
+        "description": "一个整数"
+      }
+    ],
+    "format": "{n}",
+    "description": "输入一个整数`n`。\n\n####"
+  },
+  "testCaseRules": {
+    "totalCount": 6,
+    "strategies": [
+      {
+        "strategy": "random",
+        "count": 3
+      },
+      {
+        "strategy": "boundary",
+        "count": 2
+      },
+      {
+        "strategy": "error",
+        "count": 1
+      }
+    ]
+  },
+  "solutionLanguage": ""
+}

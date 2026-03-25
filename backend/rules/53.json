@@ -1,0 +1,37 @@
+{
+  "problemId": "53",
+  "inputFormat": {
+    "type": "structured",
+    "variables": [
+      {
+        "name": "str",
+        "type": "string",
+        "range": {
+          "min": 1,
+          "max": 10000
+        },
+        "description": "一个字符串"
+      }
+    ],
+    "format": "{str}",
+    "description": "一个只包含大小写字母，长度小于 10 的4次方的字符串"
+  },
+  "testCaseRules": {
+    "totalCount": 6,
+    "strategies": [
+      {
+        "strategy": "random",
+        "count": 3
+      },
+      {
+        "strategy": "boundary",
+        "count": 2
+      },
+      {
+        "strategy": "error",
+        "count": 1
+      }
+    ]
+  },
+  "solutionLanguage": ""
+}

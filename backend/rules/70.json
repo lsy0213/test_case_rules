@@ -1,0 +1,27 @@
+{
+  "problemId": "70",
+  "inputFormat": {
+    "type": "structured",
+    "description": "输入共有 3 行。第 1 行有两个正整数 `$$N(1 \\le N \\le 10^3）$$` 和 `$$T(1 \\le T \\le 10^3）$$`，表示 `$$N$$` 个工人，`$$N$$` 个任务 `$$A$$` 和 `$$N$$` 个任务 `$$B$$`，标准工作时间 `$$T$$`。接下来两行中的每一行都有 `$$N$$` 个正整数；第一行表示各 `$$A$$` 类型任务所需的时间 `$$t_i(1 \\le t_i \\le 10^3)$$`，第二行表示各 `$$B$$` 类型任务所需的时间 `$$t_j(1 \\le t_j \\le 10^3)$$`。整数之间以空格间隔。\n\n####",
+    "variables": [],
+    "format": ""
+  },
+  "testCaseRules": {
+    "totalCount": 6,
+    "strategies": [
+      {
+        "strategy": "random",
+        "count": 3
+      },
+      {
+        "strategy": "boundary",
+        "count": 2
+      },
+      {
+        "strategy": "error",
+        "count": 1
+      }
+    ]
+  },
+  "solutionLanguage": ""
+}

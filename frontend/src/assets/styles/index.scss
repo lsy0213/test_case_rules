@@ -1,0 +1,97 @@
+@import 'variables';
+@import 'mixin';
+
+body {
+  height: 100%;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-family: Helvetica Neue, Helvetica, PingFang SC, Hiragino Sans GB, Microsoft YaHei, Arial, sans-serif;
+}
+
+html {
+  height: 100%;
+  box-sizing: border-box;
+}
+
+#app {
+  height: 100%;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: inherit;
+}
+
+a:focus,
+a:active {
+  outline: none;
+}
+
+a,
+a:focus,
+a:hover {
+  cursor: pointer;
+  color: inherit;
+  text-decoration: none;
+}
+
+// 主内容区（与 eladmin 一致）
+.app-container {
+  padding: 20px 20px 45px 20px;
+}
+
+.pagination-container {
+  margin-top: 30px;
+}
+
+.text-center {
+  text-align: center;
+}
+
+.link-type,
+.link-type:focus {
+  color: #337ab7;
+  cursor: pointer;
+  &:hover {
+    color: rgb(32, 160, 255);
+  }
+}
+
+// 页面切换过渡（与 eladmin 一致）
+.fade-transform-leave-active,
+.fade-transform-enter-active {
+  transition: all 0.2s;
+}
+
+.fade-transform-enter-from {
+  opacity: 0;
+  transform: translateX(-20px);
+}
+
+.fade-transform-leave-to {
+  opacity: 0;
+  transform: translateX(20px);
+}
+
+/* 题目描述/草稿描述悬浮层：白底、深蓝字（popper 在 body 下，需全局样式） */
+.desc-tooltip-popper.el-popper,
+.desc-tooltip-popper.el-tooltip__popper {
+  background-color: #fff !important;
+  border: 1px solid #e4e7ed !important;
+  box-shadow: 0 2px 12px 0 rgba(0, 0, 0, 0.1) !important;
+}
+.desc-tooltip-popper .el-tooltip__content {
+  background-color: #fff !important;
+  color: #1f6feb !important;
+}
+/* 题目描述 tooltip 内 Markdown 渲染：恢复正文色，避免被上面深蓝色覆盖 */
+.desc-tooltip-popper .desc-tooltip-markdown,
+.desc-tooltip-popper .desc-tooltip-markdown .markdown-body {
+  color: #303133 !important;
+}
+.desc-tooltip-popper .el-popper__arrow::before {
+  background: #fff !important;
+  border: 1px solid #e4e7ed !important;
+}

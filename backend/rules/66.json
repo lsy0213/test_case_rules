@@ -1,0 +1,46 @@
+{
+  "problemId": "66",
+  "inputFormat": {
+    "type": "structured",
+    "variables": [
+      {
+        "name": "a",
+        "type": "integer",
+        "range": {
+          "min": 0,
+          "max": 100
+        },
+        "description": "一个整数"
+      },
+      {
+        "name": "b",
+        "type": "integer",
+        "range": {
+          "min": 0,
+          "max": 100
+        },
+        "description": "一个整数"
+      }
+    ],
+    "format": "{a} {b}",
+    "description": "两个整数，用空格隔开，分别代表 `a`，`b`。"
+  },
+  "testCaseRules": {
+    "totalCount": 6,
+    "strategies": [
+      {
+        "strategy": "random",
+        "count": 3
+      },
+      {
+        "strategy": "boundary",
+        "count": 2
+      },
+      {
+        "strategy": "error",
+        "count": 1
+      }
+    ]
+  },
+  "solutionLanguage": ""
+}

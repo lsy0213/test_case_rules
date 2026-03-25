@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>测试用例规则生成系统</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- MathJax 3：题目描述中的 $$...$$ / $...$ 在展示时排版（与 Typora、Obsidian 等一致） -->
+    <script>
+      window.MathJax = {
+        tex: {
+          packages: { '[+]': ['ams', 'newcommand', 'configmacros'] },
+          inlineMath: [
+            ['\\(', '\\)'],
+            ['$', '$'],
+          ],
+          displayMath: [
+            ['$$', '$$'],
+            ['\\[', '\\]'],
+          ],
+          processEscapes: true,
+          processEnvironments: true,
+        },
+        svg: { fontCache: 'global' },
+        options: {
+          skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
+          enableMenu: false,
+        },
+        startup: {
+          ready() {
+            return MathJax.startup.defaultReady().then(() => {
+              window.__MATHJAX_READY__ = true;
+            });
+          },
+        },
+      };
+    </script>
+    <script
+      id="MathJax-script"
+      defer
+      src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"
+    ></script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
