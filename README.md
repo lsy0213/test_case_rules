@@ -7,7 +7,7 @@
 ### 1. 环境要求
 
 - 后端：Python 3.8+、Flask 2.0+（依赖见 `backend/requirements.txt`）
-- **混合 NLP（可选）**：`jieba` 已在主依赖中；HanLP + M3E 见 `backend/requirements-hybrid.txt`，模型放 `backend/models/hanlp` 与 `backend/models/m3e-base`（说明见 `backend/models/README.md`）。解析管线顺序与模块说明见 **`backend/core/parsing/README.md`**
+- **混合 NLP（可选）**：`jieba` 在主依赖中；**spaCy** 中文模型置于 `backend/models/zh_core_web_sm`；**M3E** 句向量见 `backend/models/README.md`（`m3e-base`）。解析管线：`preprocessor` → **并行**「启发式正则槽位」与「句法/依存 + 正则增强分支」→ `hybrid_merge` → 约束/M3E → 置信度与 LLM。
 - 前端：Node.js 18+、npm / pnpm / yarn（用于运行 Vue3 + Vite 开发环境）
 
 ### 2. 数据库配置
@@ -77,7 +77,12 @@ npm run dev
 ### 4. 访问系统（开发）
 
 前端开发地址：`http://localhost:5173`  
-后端 API：`http://localhost:5000/api/...`（通过 Vite 代理转发）
+后端 API：`http://localhost:5000/api/...`（通过 Vite 代理转发）  
+探活：`GET http://localhost:5000/api/health`（无需登录，返回 `status: ok`）
+
+**解析较慢时排查**：`/api/analyze` 返回的 `data.parse_timings_ms` 会列出各阶段耗时（毫秒）。若 **`llm_strategy_ms` 占绝大部分**，说明卡在「解析路由」里的 Ollama 调用（置信度低于 `parse_bypass_confidence` 时会 repair/generate）。处理方式：① 将 `LLM_CONFIG` 里 **`parse_bypass_confidence`** 略调高（如 `0.78`～`0.82`）以更多跳过 LLM；② 调低 **`parse_repair_num_predict` / `parse_generate_num_predict`** 缩短单次生成；③ 开发阶段设 **`LLM_PARSE_ENABLED=false`** 完全关闭解析路由里的 LLM。其它项：首次加载 M3E/spaCy/jieba；可设 `DISABLE_M3E=1` 对比。M3E 模型建议放在 `backend/models/m3e-base`。
+
+**当前能力概览**：题目解析（jieba + 并行槽位/句法分支 + M3E + LLM 路由）、规则 JSON 与用例生成、题库与草稿、规则模板与校验记录 API、仪表盘统计；需配置 MySQL 与（可选）本地 LLM / M3E 模型。
 
 **演示账户**：
 - 管理员：`admin` / `admin123`
@@ -171,6 +176,13 @@ rules/20.json
 - **修改规则**：通过 `/api/save_rule` 保存修改后的规则（会自动同步到文件和数据库，并更新 `problemId` 为数字ID）
 - **规则列表**：通过 `/api/problems` 查看所有规则（返回数字格式的 `problemId`）
 
+### 版本记录接口（前后端约定）
+
+- **主接口（推荐）**：`GET /api/versions`，可选 `problem_id` 查询参数（例如 `/api/versions?problem_id=20`）
+- **兼容接口**：`GET /api/problems/<problemId>/versions`（与主接口返回结构一致，便于兼容旧前端调用）
+- **版本详情**：`GET /api/versions/<id>`
+- **版本回滚**：`POST /api/versions/<id>/rollback`
+
 ### 数据库迁移
 
 首次运行会自动添加 `rule_json` 字段，或手动执行：
@@ -191,7 +203,7 @@ TestCaseProject/
 │   ├── config/
 │   │   └── settings.py              # 配置（数据库、路径、端口等）
 │   ├── core/
-│   │   ├── parsing/                 # 题目解析（jieba→HanLP→正则→M3E），见 core/README.md
+│   │   ├── parsing/                 # 题目解析（jieba、并行槽位、M3E、LLM 路由）
 │   │   ├── rule_generator.py        # 规则文件生成（标准 JSON）
 │   │   ├── rule_schema.py           # 规则结构校验
 │   │   └── …                        # captcha、llm_validator 等

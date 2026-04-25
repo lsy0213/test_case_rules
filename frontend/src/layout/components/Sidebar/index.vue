@@ -64,6 +64,16 @@
           <el-menu-item index="/exports">导出记录</el-menu-item>
         </el-sub-menu>
 
+        <!-- 内容组织 -->
+        <el-sub-menu index="content-group">
+          <template #title>
+            <el-icon><Files /></el-icon>
+            <span>内容组织</span>
+          </template>
+          <el-menu-item v-if="isAdmin" index="/system/subjects">学科管理</el-menu-item>
+          <el-menu-item v-if="isAdmin || isCourseLead" index="/system/chapters">章节 / 知识点</el-menu-item>
+        </el-sub-menu>
+
         <!-- 系统 -->
         <el-sub-menu index="system-group">
           <template #title>
@@ -91,6 +101,7 @@ import {
   CircleCheck,
   Histogram,
   Setting,
+  Files,
 } from '@element-plus/icons-vue';
 import Logo from './Logo.vue';
 import { useSidebar } from '../../useSidebar';
@@ -108,6 +119,8 @@ const activeMenu = computed(() => {
   if (path.startsWith('/validation/')) return '/validation';
   if (path.startsWith('/system/users')) return '/system/users';
   if (path.startsWith('/system/configs')) return '/system/configs';
+  if (path.startsWith('/system/subjects')) return '/system/subjects';
+  if (path.startsWith('/system/chapters')) return '/system/chapters';
   return path || '/';
 });
 
@@ -118,6 +131,7 @@ const variables = {
 };
 
 const isAdmin = computed(() => currentUser.value?.role === 'admin');
+const isCourseLead = computed(() => currentUser.value?.role === 'course_lead');
 
 function loadUser() {
   const userStr = localStorage.getItem('auth_user');

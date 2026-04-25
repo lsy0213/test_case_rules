@@ -1,11 +1,19 @@
 /**
  * 规则版本 API（rule_versions 表）
- * 后端需实现：GET /api/problems/:problemId/versions, GET /api/versions/:id
+ * 已支持：
+ * - GET /api/problems/:problemId/versions
+ * - GET /api/versions
+ * - GET /api/versions/:id
+ * - POST /api/versions/:id/rollback
  */
 import http from './http';
 
 export function listVersionsByProblem(problemId, params = {}) {
-  return http.get(`/api/problems/${problemId}/versions`, { params });
+  // Deprecated: keep as compatibility alias, prefer listVersions({ problem_id }).
+  return listVersions({
+    ...params,
+    problem_id: problemId,
+  });
 }
 
 export function listVersions(params = {}) {

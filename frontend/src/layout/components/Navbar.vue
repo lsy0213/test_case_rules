@@ -40,6 +40,7 @@ import Hamburger from '@/components/Hamburger.vue';
 import Breadcrumb from '@/components/Breadcrumb.vue';
 import { useSidebar } from '../useSidebar';
 import http from '@/api/http';
+import { resetBatchImportState } from '@/composables/useBatchImport';
 
 const router = useRouter();
 const { isCollapse, toggleSideBar } = useSidebar();
@@ -72,6 +73,7 @@ async function handleLogout() {
   } catch (e) {
     console.error(e);
   } finally {
+    resetBatchImportState();
     localStorage.removeItem('auth_token');
     localStorage.removeItem('auth_user');
     currentUser.value = null;

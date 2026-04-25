@@ -5,6 +5,9 @@
 </template>
 
 <script setup>
+import { initSiteInfo } from '@/composables/useSiteInfo';
+
+initSiteInfo();
 </script>
 
 <style>

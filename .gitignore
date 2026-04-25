@@ -131,3 +131,7 @@ backend/models/**
 !backend/models/README.md
 !backend/models/.gitkeep
 
+# Generated rule data
+backend/rules/*.json
+!backend/rules/.gitkeep
+

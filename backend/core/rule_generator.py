@@ -9,14 +9,67 @@
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
-from core.parsing.text_sections import (
+from db.rule_db import _as_dict
+
+from .parsing.preprocessor import (
     extract_input_format_description,
     extract_input_format_section_text,
 )
 
-# 对外仍可从 rule_generator 导入小节抽取函数（兼容旧代码）
+# 标量整数默认范围（题面未给范围时）
+_DEFAULT_INT_RANGE = {"min": -1000000000, "max": 1000000000}
+# 作为数组长度 / 矩阵行列依赖的整数变量：保守上限，避免下游生成 1e9 长度数组导致 OOM
+_DIMENSION_INT_RANGE = {"min": 1, "max": 100000}
+
+
+def _infer_dimension_var_names_from_raw(raw_vars: List[Dict[str, Any]]) -> Set[str]:
+    """从 list / array2d 的 length、rows/cols 依赖名收集「维度类」变量名。"""
+    names: Set[str] = set()
+    ident = re.compile(r"^[a-zA-Z_]\w*$")
+    for v in raw_vars:
+        t = str(v.get("type") or "")
+        if "list[list[" in t:
+            for key in ("length", "sub_length"):
+                val = v.get(key)
+                if isinstance(val, str) and ident.match(val):
+                    names.add(val)
+        elif "list[" in t and "list[list[" not in t:
+            val = v.get("length") or v.get("depends_on")
+            if isinstance(val, str) and ident.match(val):
+                names.add(val)
+    return names
+
+
+def _clamp_dimension_integer_ranges(all_variables: List[Dict[str, Any]], dim_names: Set[str]) -> None:
+    """将仍为大默认区间的维度变量收紧为保守范围。"""
+    for sv in all_variables:
+        if sv.get("type") != "integer":
+            continue
+        n = sv.get("name")
+        if not n or n not in dim_names:
+            continue
+        rng = sv.get("range") or {}
+        if rng.get("min") == _DEFAULT_INT_RANGE["min"] and rng.get("max") == _DEFAULT_INT_RANGE["max"]:
+            sv["range"] = dict(_DIMENSION_INT_RANGE)
+
+
+def _sanitize_rule_text(value: Any, max_len: int = 800) -> str:
+    """
+    规范展示用字符串：去掉非法控制字符、折叠空白，避免换行/异常字符破坏 JSON 或前端渲染。
+    """
+    if value is None:
+        return ""
+    s = str(value).replace("\u200b", "").replace("\ufeff", "")
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
+    s = " ".join(s.split())
+    if len(s) > max_len:
+        s = s[: max_len - 1] + "…"
+    return s
+
+
+# 对外仍可从 rule_generator 导入小节抽取函数
 __all__ = [
     "RuleGenerator",
     "extract_input_format_description",
@@ -100,7 +153,7 @@ class RuleGenerator:
         将旧格式的规则数据转换为标准格式。
         
         标准格式要求：
-        - problemId (不是 problem_id)
+        - problemId
         - solutionLanguage (保留字段，解析时留空，由后续测试用例生成环节填写)
         - inputFormat (包含 type, variables, format, expressionConstraints)
         - testCaseRules (包含 totalCount, strategies)
@@ -123,11 +176,13 @@ class RuleGenerator:
             "testCaseRules": test_case_rules
         }
         
-        # 确保所有必填字段都存在，即使为空
-        if not standard_rule.get('inputFormat', {}).get('variables'):
-            standard_rule['inputFormat']['variables'] = []
-        if not standard_rule.get('inputFormat', {}).get('format'):
-            standard_rule['inputFormat']['format'] = ""
+        # 确保所有必填字段都存在，即使为空（inputFormat 若为 tuple/list 则先规范为 dict）
+        inp = _as_dict(standard_rule.get('inputFormat'))
+        if not inp.get('variables'):
+            inp = {**inp, 'variables': []}
+        if not inp.get('format'):
+            inp = {**inp, 'format': ''}
+        standard_rule['inputFormat'] = inp
         
         # 可选字段
         if 'outputValidation' in rule_data:
@@ -147,17 +202,36 @@ class RuleGenerator:
         constraints = rule_data.get('constraints', [])
         # 优先使用 rule_data 中的 expressionConstraints（如果 NLP 解析器已提取）
         expression_constraints = rule_data.get('expressionConstraints', [])
-        
+        input_desc = extract_input_format_description(rule_data.get('description') or '')
+        desc_for_hint = input_desc or extract_input_format_section_text(rule_data.get('description') or '')
+        # 同行多列（如 a 与 b 空格分隔）；勿与「多行 stdin」混淆——后者仍用 \\n 连接各行占位符。
+        hint_space_separated = bool(
+            re.search(r"(空格隔开|空格间隔|同一行|一行输入|一行给出)", desc_for_hint)
+        )
+        # 仅当题面明确「多行 / 每行一个元素」时才用 {arr:newline}；否则默认同行空格分隔（与多数 OJ 样例一致）。
+        array_newline_hint = bool(
+            re.search(
+                r"(每行|逐行|换行|一行一个|一行\s*一个|每行\s*一个|每行\s*\d+|按行)",
+                desc_for_hint,
+                re.I,
+            )
+        )
+
+        raw_flat: List[Dict[str, Any]] = []
+        for spec in input_spec:
+            for v in spec.get("variables") or []:
+                raw_flat.append(v)
+        dim_names = _infer_dimension_var_names_from_raw(raw_flat)
+
         # 收集所有变量
         all_variables = []
-        format_parts = []
-        multi_line = len(input_spec) > 1
+        line_format_parts: List[str] = []
 
         for spec in input_spec:
-            line_num = spec.get('line', 1)
             variables = spec.get('variables', [])
             # 当前行是否只有这一个变量（用于决定数组是否用 :newline）
-            only_var_on_line = multi_line and len(variables) == 1
+            only_var_on_line = len(variables) == 1
+            current_line_parts: List[str] = []
 
             for var in variables:
                 # 转换为标准格式的变量
@@ -166,25 +240,37 @@ class RuleGenerator:
 
                 # 构建 format 模板（下游侧支持 {arr:newline} 表示数组每行一个元素）
                 var_name = standard_var['name']
-                if standard_var['type'] == 'array' and only_var_on_line:
-                    format_parts.append(f"{{{var_name}:newline}}")
+                if (
+                    standard_var["type"] == "array"
+                    and only_var_on_line
+                    and not hint_space_separated
+                    and array_newline_hint
+                ):
+                    current_line_parts.append(f"{{{var_name}:newline}}")
                 elif standard_var['type'] == 'array':
-                    format_parts.append(f"{{{var_name}}}")
+                    current_line_parts.append(f"{{{var_name}}}")
                 elif standard_var['type'] == 'array2d':
-                    format_parts.append(f"{{{var_name}}}")
+                    current_line_parts.append(f"{{{var_name}}}")
                 else:
-                    format_parts.append(f"{{{var_name}}}")
+                    current_line_parts.append(f"{{{var_name}}}")
+
+            if current_line_parts:
+                # 同一行变量用空格拼接
+                line_format_parts.append(" ".join(current_line_parts))
         
         # 如果没有变量，创建默认结构
         if not all_variables:
             all_variables = []
-            format_parts = []
+            line_format_parts = []
         
-        # 构建 format 字符串（用空格分隔，换行用 \n）
-        format_str = " ".join(format_parts)
-        if multi_line:
-            format_str = "\\n".join(format_parts)
-        
+        # 构建 format：多行 input_spec 一律用 \\n 连接；同一行多变量仍在一个 line 内用空格拼好。
+        if len(line_format_parts) <= 1:
+            format_str = line_format_parts[0] if line_format_parts else ""
+        else:
+            format_str = "\\n".join(line_format_parts)
+
+        _clamp_dimension_integer_ranges(all_variables, dim_names)
+
         input_format = {
             "type": "structured",
             "variables": all_variables if all_variables else [],  # 确保是数组而不是 null
@@ -192,9 +278,8 @@ class RuleGenerator:
         }
         
         # inputFormat.description 仅存「输入格式」段落（下游格式），不存题目全文
-        input_desc = extract_input_format_description(rule_data.get('description') or '')
         if input_desc:
-            input_format['description'] = input_desc
+            input_format['description'] = _sanitize_rule_text(input_desc)
         
         # 添加表达式约束（如果有）
         if expression_constraints:
@@ -209,7 +294,6 @@ class RuleGenerator:
 
     def convert_variable(self, var: Dict[str, Any]) -> Dict[str, Any]:
         """
-        将旧格式的变量转换为标准格式。
         
         类型映射：
         - "int" → "integer"
@@ -241,10 +325,7 @@ class RuleGenerator:
                     standard_var['range'] = range_val
             else:
                 # 默认范围
-                standard_var['range'] = {
-                    "min": -1000000000,
-                    "max": 1000000000
-                }
+                standard_var['range'] = dict(_DEFAULT_INT_RANGE)
         
         elif var_type == 'float':
             standard_var['type'] = 'float'
@@ -345,7 +426,8 @@ class RuleGenerator:
                 if length is not None:
                     standard_var['length'] = str(length)
                 else:
-                    standard_var['length'] = "10"  # 默认长度
+                    # 题面未给出固定长度（如 stdin 一整段数组）；勿用具体数字以免误导
+                    standard_var['length'] = "*"
                 
                 # 元素范围
                 element_range = var.get('element_range') or var.get('elementRange')
@@ -362,18 +444,20 @@ class RuleGenerator:
                         "min": 1,
                         "max": 1000000
                     }
+                if element_type == "string":
+                    if "charset" in var:
+                        standard_var["charset"] = var["charset"]
+                    if "customChars" in var:
+                        standard_var["customChars"] = var["customChars"]
         else:
             # 未知类型，默认为 integer
             standard_var['type'] = 'integer'
-            standard_var['range'] = {
-                "min": -1000000000,
-                "max": 1000000000
-            }
+            standard_var['range'] = dict(_DEFAULT_INT_RANGE)
         
-        # 描述
+        # 描述（单行化，避免导出/前端断行错乱）
         if var.get('description'):
-            standard_var['description'] = var['description']
-        
+            standard_var['description'] = _sanitize_rule_text(var["description"])
+
         return standard_var
 
     def convert_test_case_rules(self, rule_data: Dict[str, Any]) -> Dict[str, Any]:

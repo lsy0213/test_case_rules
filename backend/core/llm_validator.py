@@ -9,7 +9,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
+
+from db.rule_db import _as_dict
+
+# 优先使用 Ollama 官方 SDK（本地调用更稳定，支持 format='json'）
+try:
+    import ollama  # type: ignore
+except Exception:
+    ollama = None
 
 # 使用标准库以不增加依赖；若需更好超时/重试可改为 requests
 try:
@@ -21,30 +30,69 @@ except ImportError:
 
 
 def get_config() -> Dict[str, Any]:
-    """从 config 读取 LLM 配置，支持环境变量覆盖。"""
+    """从 config 读取 LLM 配置。模型固定使用 qwen3.5:0.8b。"""
     try:
-        from config.settings import LLM_CONFIG
+        from ..config.settings import LLM_CONFIG
         base = dict(LLM_CONFIG)
     except Exception:
         base = {}
+    parse_def = str(base.get("parse_enabled", True)).lower() in ("1", "true", "yes")
+    try:
+        thr = float(base.get("parse_confidence_threshold", 0.45))
+    except (TypeError, ValueError):
+        thr = 0.45
+    try:
+        parse_to = int(base.get("parse_timeout_seconds", 180))
+    except (TypeError, ValueError):
+        parse_to = 180
+    try:
+        bypass_conf = float(base.get("parse_bypass_confidence", 0.8))
+    except (TypeError, ValueError):
+        bypass_conf = 0.8
+    try:
+        repair_np = int(base.get("parse_repair_num_predict", 512))
+    except (TypeError, ValueError):
+        repair_np = 512
+    try:
+        gen_np = int(base.get("parse_generate_num_predict", 512))
+    except (TypeError, ValueError):
+        gen_np = 512
     return {
         "base_url": os.environ.get("LLM_BASE_URL", base.get("base_url", "http://127.0.0.1:11434")),
-        "model": os.environ.get("LLM_MODEL", base.get("model", "llama3.2")),
+        # 解析补全场景固定模型，避免环境变量误覆盖到不可用模型。
+        "model": "qwen3.5:0.8b",
         "timeout_seconds": int(os.environ.get("LLM_TIMEOUT", base.get("timeout_seconds", 60))),
         "enabled": os.environ.get("LLM_VALIDATION_ENABLED", str(base.get("enabled", True))).lower() in ("1", "true", "yes"),
+        "parse_enabled": os.environ.get("LLM_PARSE_ENABLED", str(parse_def)).lower() in ("1", "true", "yes"),
+        "parse_confidence_threshold": float(
+            os.environ.get("LLM_PARSE_CONFIDENCE_THRESHOLD", str(thr))
+        ),
+        "parse_timeout_seconds": int(
+            os.environ.get("LLM_PARSE_TIMEOUT", str(parse_to))
+        ),
+        "parse_bypass_confidence": float(
+            os.environ.get("LLM_PARSE_BYPASS_CONFIDENCE", str(bypass_conf))
+        ),
+        "parse_repair_num_predict": int(
+            os.environ.get("LLM_PARSE_REPAIR_NUM_PREDICT", str(repair_np))
+        ),
+        "parse_generate_num_predict": int(
+            os.environ.get("LLM_PARSE_GENERATE_NUM_PREDICT", str(gen_np))
+        ),
     }
 
 
 def build_prompt(problem_description: str, rule_json: Dict[str, Any]) -> str:
     """构建发给大模型的提示：题目描述 + 规则摘要，要求模型做一致性/遗漏/格式检查。"""
     # 规则摘要：只取关键字段，避免 token 过长
+    inp = _as_dict(rule_json.get("inputFormat"))
     summary: Dict[str, Any] = {
         "problemId": rule_json.get("problemId"),
         "inputFormat": {
-            "type": rule_json.get("inputFormat", {}).get("type"),
-            "variables": rule_json.get("inputFormat", {}).get("variables", []),
-            "format": rule_json.get("inputFormat", {}).get("format"),
-            "expressionConstraints": rule_json.get("inputFormat", {}).get("expressionConstraints", []),
+            "type": inp.get("type"),
+            "variables": inp.get("variables", []),
+            "format": inp.get("format"),
+            "expressionConstraints": inp.get("expressionConstraints", []),
         },
         "testCaseRules": rule_json.get("testCaseRules"),
     }
@@ -66,38 +114,180 @@ def build_prompt(problem_description: str, rule_json: Dict[str, Any]) -> str:
 直接输出上述三点内容，不要输出多余前缀或代码块标记。"""
 
 
-def call_ollama(base_url: str, model: str, prompt: str, timeout_seconds: int) -> Tuple[bool, str]:
+def _call_ollama_internal(
+    base_url: str,
+    model: str,
+    prompt: str,
+    timeout_seconds: int,
+    *,
+    num_predict: Optional[int] = None,
+    format_json: bool = False,
+    temperature: Optional[float] = None,
+) -> Tuple[bool, str, str]:
     """
     调用 Ollama 风格 API：POST {base_url}/api/generate，body: {"model": "...", "prompt": "...", "stream": false}。
     返回 (成功与否, 模型回复文本)。
+    num_predict: 最大生成 token 数（长 JSON 补全时可设 4096）。
     """
-    url = f"{base_url.rstrip('/')}/api/generate"
-    body = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode("utf-8")
-    req = urllib.request.Request(url, data=body, method="POST")
-    req.add_header("Content-Type", "application/json")
-    ctx = ssl.create_default_context()
-    if base_url.startswith("https"):
-        # 本地自签名可忽略证书（仅开发环境建议）
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+    def _http_chat_call(with_options: bool = True) -> Tuple[bool, str, str]:
+        """直接走 /api/chat，兼容部分模型在 SDK/chat 参数组合下返回空文本的情况。"""
+        path_name = "http_chat_options" if with_options else "http_chat_plain"
+        try:
+            url = f"{base_url.rstrip('/')}/api/chat"
+            payload: Dict[str, Any] = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+            }
+            options: Dict[str, Any] = {}
+            if with_options and num_predict is not None:
+                options["num_predict"] = int(num_predict)
+            if with_options and temperature is not None:
+                options["temperature"] = float(temperature)
+            if options:
+                payload["options"] = options
+            if format_json:
+                payload["format"] = "json"
+            body = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(url, data=body, method="POST")
+            req.add_header("Content-Type", "application/json")
+            ctx = ssl.create_default_context()
+            if base_url.startswith("https"):
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            with urllib.request.urlopen(req, timeout=timeout_seconds, context=ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                text = (data.get("message", {}).get("content") or "").strip()
+                return True, text, path_name
+        except urllib.error.HTTPError as e:
+            try:
+                err_body = e.read().decode("utf-8")
+            except Exception:
+                err_body = str(e)
+            return False, f"HTTP {e.code}: {err_body}", path_name
+        except urllib.error.URLError as e:
+            return False, f"连接失败: {e.reason}", path_name
+        except Exception as e:
+            return False, str(e), path_name
+
+    # 首选与 test.py 一致的 /api/chat 调用（不带 options/format），稳定性最高
+    ok0, text0, path0 = _http_chat_call(with_options=False)
+    if ok0 and text0:
+        return True, text0, path0
+    # 次选：带 options 的 /api/chat
+    ok1, text1, path1 = _http_chat_call(with_options=True)
+    if ok1 and text1:
+        return True, text1, path1
+    # 最后再尝试 SDK
+    if ollama is not None:
+        try:
+            options: Dict[str, Any] = {}
+            if num_predict is not None:
+                options["num_predict"] = int(num_predict)
+            if temperature is not None:
+                options["temperature"] = float(temperature)
+            client = ollama.Client(host=base_url.rstrip("/"))
+            kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+            }
+            if options:
+                kwargs["options"] = options
+            if format_json:
+                kwargs["format"] = "json"
+            data = client.chat(**kwargs)
+            text = (data.get("message", {}).get("content") or "").strip()
+            if text:
+                return True, text, "sdk_chat"
+        except Exception:
+            pass
+
+    # 原生 HTTP（兼容旧路径 /api/generate）
     try:
+        url = f"{base_url.rstrip('/')}/api/generate"
+        payload: Dict[str, Any] = {"model": model, "prompt": prompt, "stream": False}
+        options: Dict[str, Any] = {}
+        if num_predict is not None:
+            options["num_predict"] = int(num_predict)
+        if temperature is not None:
+            options["temperature"] = float(temperature)
+        if options:
+            payload["options"] = options
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        ctx = ssl.create_default_context()
+        if base_url.startswith("https"):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
         with urllib.request.urlopen(req, timeout=timeout_seconds, context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             text = (data.get("response") or "").strip()
-            return True, text
+            return True, text, "http_generate"
     except urllib.error.HTTPError as e:
         try:
             err_body = e.read().decode("utf-8")
         except Exception:
             err_body = str(e)
-        return False, f"HTTP {e.code}: {err_body}"
+        return False, f"HTTP {e.code}: {err_body}", "http_generate"
     except urllib.error.URLError as e:
-        return False, f"连接失败: {e.reason}"
+        return False, f"连接失败: {e.reason}", "http_generate"
     except Exception as e:
-        return False, str(e)
+        return False, str(e), "http_generate"
 
 
-def call_openai_compatible(base_url: str, model: str, prompt: str, timeout_seconds: int) -> Tuple[bool, str]:
+def call_ollama_with_meta(
+    base_url: str,
+    model: str,
+    prompt: str,
+    timeout_seconds: int,
+    *,
+    num_predict: Optional[int] = None,
+    format_json: bool = False,
+    temperature: Optional[float] = None,
+) -> Tuple[bool, str, str]:
+    return _call_ollama_internal(
+        base_url,
+        model,
+        prompt,
+        timeout_seconds,
+        num_predict=num_predict,
+        format_json=format_json,
+        temperature=temperature,
+    )
+
+
+def call_ollama(
+    base_url: str,
+    model: str,
+    prompt: str,
+    timeout_seconds: int,
+    *,
+    num_predict: Optional[int] = None,
+    format_json: bool = False,
+    temperature: Optional[float] = None,
+) -> Tuple[bool, str]:
+    ok, text, _path = _call_ollama_internal(
+        base_url,
+        model,
+        prompt,
+        timeout_seconds,
+        num_predict=num_predict,
+        format_json=format_json,
+        temperature=temperature,
+    )
+    return ok, text
+
+
+def call_openai_compatible(
+    base_url: str,
+    model: str,
+    prompt: str,
+    timeout_seconds: int,
+    *,
+    max_tokens: int = 1024,
+) -> Tuple[bool, str]:
     """
     调用 OpenAI 兼容接口：POST {base_url}/v1/chat/completions，
     body: {"model": "...", "messages": [{"role": "user", "content": "..."}]}。
@@ -106,7 +296,7 @@ def call_openai_compatible(base_url: str, model: str, prompt: str, timeout_secon
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 1024,
+        "max_tokens": int(max_tokens),
     }).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST")
     req.add_header("Content-Type", "application/json")
@@ -232,3 +422,83 @@ def validate_with_llm(
         "result_details": {"raw_response": text, "model": model, "base_url": base_url},
         "suggestions": suggestions[:5],
     }
+
+
+# ---------------------------------------------------------------------------
+# 解析补全：variables 为空或置信度低时，由 LLM 生成结构化 inputFormat
+# ---------------------------------------------------------------------------
+
+
+def _first_balanced_object_slice(s: str) -> Optional[str]:
+    """从首个 `{` 起按字符串规则配对花括号，避免 JSON 字符串内的 `{` `}` 打断深度计数。"""
+    start = s.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(s)):
+        ch = s[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return s[start : i + 1]
+    return None
+
+
+def _loads_json_dict_maybe_repair(raw: str) -> Optional[Dict[str, Any]]:
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        pass
+    try:
+        import json_repair  # type: ignore
+
+        obj = json_repair.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def extract_json_object(text: str) -> Optional[Dict[str, Any]]:
+    """从模型回复中提取单个 JSON 对象：优先 markdown 代码块，再全文；花括号配对时忽略字符串内括号。"""
+    if not text or not text.strip():
+        return None
+    s = text.strip()
+    # 自后向前尝试每个 ``` 代码块（通常最后一个最完整）
+    for m in reversed(list(re.finditer(r"```(?:json)?\s*([\s\S]*?)```", s, re.I))):
+        inner = m.group(1).strip()
+        obj = _loads_json_dict_maybe_repair(inner)
+        if obj is not None:
+            return obj
+        chunk = _first_balanced_object_slice(inner)
+        if chunk:
+            obj = _loads_json_dict_maybe_repair(chunk)
+            if obj is not None:
+                return obj
+    obj = _loads_json_dict_maybe_repair(s)
+    if obj is not None:
+        return obj
+    chunk = _first_balanced_object_slice(s)
+    if chunk:
+        return _loads_json_dict_maybe_repair(chunk)
+    return None
+
+

@@ -3,6 +3,7 @@ import vue from '@vitejs/plugin-vue';
 import path from 'path';
 
 // Vite config: dev server proxies API requests to Flask backend on :5000
+// Monaco Worker：见 src/monacoSetup.js（勿再用 vite-plugin-monaco-editor 与 0.52 的 module worker 混用）
 export default defineConfig({
   plugins: [vue()],
   resolve: {
@@ -23,7 +24,7 @@ export default defineConfig({
     }
   },
   build: {
-    outDir: 'dist'
-  }
+    outDir: 'dist',
+  },
 });
 

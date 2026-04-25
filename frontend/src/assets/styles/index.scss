@@ -1,5 +1,6 @@
 @import 'variables';
 @import 'mixin';
+@import 'micro-interactions';
 
 body {
   height: 100%;
@@ -59,20 +60,22 @@ a:hover {
   }
 }
 
-// 页面切换过渡（与 eladmin 一致）
+// 页面切换过渡（略加长，更顺滑）
 .fade-transform-leave-active,
 .fade-transform-enter-active {
-  transition: all 0.2s;
+  transition:
+    opacity 0.28s ease,
+    transform 0.28s cubic-bezier(0.33, 1, 0.68, 1);
 }
 
 .fade-transform-enter-from {
   opacity: 0;
-  transform: translateX(-20px);
+  transform: translateX(-16px);
 }
 
 .fade-transform-leave-to {
   opacity: 0;
-  transform: translateX(20px);
+  transform: translateX(12px);
 }
 
 /* 题目描述/草稿描述悬浮层：白底、深蓝字（popper 在 body 下，需全局样式） */

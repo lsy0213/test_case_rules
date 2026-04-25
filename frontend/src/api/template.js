@@ -1,6 +1,6 @@
 /**
  * 规则模板 API（rule_templates 表）
- * 后端需实现：GET /api/templates, GET /api/templates/:id, POST /api/templates, PUT /api/templates/:id, DELETE /api/templates/:id
+ * Flask：GET/POST /api/templates，GET/PUT/DELETE /api/templates/:id，POST /apply，PUT /rate
  */
 import http from './http';
 
@@ -33,6 +33,16 @@ export function recommendTemplatesByProblem(problemId, params = {}) {
 /** 记录模板被应用一次（使用次数 +1） */
 export function applyTemplateRecord(id) {
   return http.post(`/api/templates/${id}/apply`);
+}
+
+/**
+ * 基于模板创建一个新的草稿题目。
+ * @param {number|string} id 模板 id
+ * @param {object} payload { description: string(必填), title?: string }
+ * @returns { success, data: { problemId, title } }
+ */
+export function applyTemplateToNewProblem(id, payload) {
+  return http.post(`/api/templates/${id}/apply-to-new`, payload);
 }
 
 /** 提交模板评分 0-5 */

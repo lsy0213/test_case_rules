@@ -73,19 +73,23 @@ NLP_CONFIG = {
     'max_retry_attempts': 3
 }
 
-# 混合解析：jieba + HanLP + M3E，见 core/parsing/nlp_backend.py
-# 默认本地目录：backend/models/hanlp 与 backend/models/m3e-base（存在且非空则优先加载）
+# 混合解析：jieba + spaCy（本地 zh_core_web_sm，见 backend/models/）+ M3E
+# M3E 默认本地目录：backend/models/m3e-base（存在且非空则优先加载）
 HYBRID_NLP_CONFIG = {
-    'enable_hanlp': True,
+    # 并行：启发式正则槽位 + 依存/句法增强分支，合并后再算 confidence 与 LLM 路由
+    'enable_hybrid_parallel_input_spec': True,
     'enable_m3e': True,
     'm3e_model': 'moka-ai/m3e-base',
     'm3e_similarity_threshold': 0.82,
-    # M3E 参与编码的最大句数（控制耗时）
-    'm3e_max_sentences': 48,
+    # M3E 仅对「输入格式」截取文本编码（避免整篇 Markdown/样例拖慢）
+    'm3e_use_input_section_only': True,
+    # M3E 参与编码的最大句数（Markdown 按行切分易爆多句，保持较小）
+    'm3e_max_sentences': 20,
+    # 句法并行分支最多处理的子句数（防止长题面反复跑 spaCy）
+    'max_syntax_clauses': 64,
     # 是否把 M3E 命中写入 rule['constraints']（易与 Markdown 标题误匹配，默认关闭）
     'm3e_append_to_constraints': False,
     'm3e_templates': None,
-    'hanlp_local_dir': None,
     'm3e_local_dir': None,
 }
 
@@ -93,10 +97,22 @@ HYBRID_NLP_CONFIG = {
 LLM_CONFIG = {
     'enabled': True,
     'base_url': 'http://127.0.0.1:11434',  # Ollama 默认；Open WebUI / 其他兼容接口请改此处
-    'model': 'llama3.2',
+    'model': 'qwen3.5:0.8b',
     'timeout_seconds': 60,
+
+    'parse_timeout_seconds': 180,
+    # 解析补全：仅在 NLP 解析后 variables 为空或 confidence 低于阈值时调用 LLM 生成 inputFormat
+    'parse_enabled': True,
+    'parse_confidence_threshold': 0.45,
+    # parse_problem 内「LLM 解析路由」：置信度 >= 此值则跳过 Ollama（原硬编码 0.8）
+    'parse_bypass_confidence': 0.76,
+    # repair / generate 的 num_predict，过大时本地模型一次可跑数十秒
+    'parse_repair_num_predict': 1024,
+    'parse_generate_num_predict': 1536,
 }
 # 环境变量可覆盖：LLM_BASE_URL, LLM_MODEL, LLM_TIMEOUT, LLM_VALIDATION_ENABLED, LLM_API_STYLE(ollama|openai)
+# LLM_PARSE_ENABLED, LLM_PARSE_CONFIDENCE_THRESHOLD, LLM_PARSE_TIMEOUT
+# LLM_PARSE_BYPASS_CONFIDENCE, LLM_PARSE_REPAIR_NUM_PREDICT, LLM_PARSE_GENERATE_NUM_PREDICT
 
 # 规则文件配置
 RULE_CONFIG = {

@@ -8,9 +8,10 @@
 
 <script setup>
 import { useSidebar } from '../../useSidebar';
+import { useSiteInfo } from '@/composables/useSiteInfo';
 
 const { isCollapse } = useSidebar();
-const title = '测试用例规则生成系统';
+const { siteName: title } = useSiteInfo();
 </script>
 
 <style lang="scss" scoped>

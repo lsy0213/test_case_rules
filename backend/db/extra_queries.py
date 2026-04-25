@@ -23,7 +23,26 @@ from sqlalchemy import select, func, desc
 from sqlalchemy.orm import Session
 
 from db.session import SessionLocal
-from db.models import RuleTemplate, RuleValidation, RuleVersion, RuleSimilarity, Problem
+from db.models import RuleTemplate, RuleValidation, RuleVersion, RuleSimilarity, Problem, User
+
+
+def _attach_creator(db: Session, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """为 rule_template dict 列表补充 creator_name（JOIN users 表）。"""
+    if not rows:
+        return rows
+    user_ids = [r.get("created_by") for r in rows if r.get("created_by")]
+    if not user_ids:
+        for r in rows:
+            r["creator_name"] = None
+        return rows
+    users = db.scalars(select(User).where(User.id.in_(set(user_ids)))).all()
+    id_to_name = {
+        u.id: (u.real_name or u.username or f"用户#{u.id}") for u in users
+    }
+    for r in rows:
+        uid = r.get("created_by")
+        r["creator_name"] = id_to_name.get(uid) if uid else None
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -31,9 +50,22 @@ from db.models import RuleTemplate, RuleValidation, RuleVersion, RuleSimilarity,
 # ---------------------------------------------------------------------------
 
 
+_JSON_TEXT_COLS = {
+    "rule_json",
+    "template_json",
+    "result_details",
+    "suggestions",
+    "comparison_details",
+    "parameters",
+}
+
+
 def serialize_model(obj) -> Dict[str, Any]:
     """
     将 SQLAlchemy 模型对象序列化为 dict，并格式化 datetime。
+
+    对历史库可能存在的「JSON 列里写了字符串」做透明兜底：
+    若列名属于 ``_JSON_TEXT_COLS`` 且取出来是 str，则尝试 ``json.loads`` 转成 dict/list。
     """
     if obj is None:
         return {}
@@ -43,8 +75,14 @@ def serialize_model(obj) -> Dict[str, Any]:
         v = getattr(obj, key)
         if hasattr(v, "strftime"):
             out[key] = v.strftime("%Y-%m-%d %H:%M:%S")
-        else:
-            out[key] = v
+            continue
+        if key in _JSON_TEXT_COLS and isinstance(v, str) and v:
+            try:
+                out[key] = json.loads(v)
+                continue
+            except Exception:
+                pass
+        out[key] = v
     return out
 
 
@@ -53,8 +91,16 @@ def serialize_model(obj) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def list_templates(name: Optional[str] = None, category: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
-    """规则模板列表；可按名称模糊、分类精确筛选。"""
+def list_templates(
+    name: Optional[str] = None,
+    category: Optional[str] = None,
+    subject_id: Optional[int] = None,
+    limit: int = 100,
+) -> List[Dict[str, Any]]:
+    """规则模板列表；可按名称模糊、分类精确、学科范围筛选。返回附带 creator_name。
+
+    subject_id 不为 None 时，返回该学科下的模板 + 系统级模板（subject_id IS NULL）。
+    """
     try:
         db: Session = SessionLocal()
         stmt = select(RuleTemplate)
@@ -63,9 +109,14 @@ def list_templates(name: Optional[str] = None, category: Optional[str] = None, l
             stmt = stmt.where(RuleTemplate.name.like(like))
         if category:
             stmt = stmt.where(RuleTemplate.category == category)
+        if subject_id is not None:
+            stmt = stmt.where(
+                (RuleTemplate.subject_id == int(subject_id)) | (RuleTemplate.subject_id.is_(None))
+            )
         stmt = stmt.order_by(desc(RuleTemplate.use_count), desc(RuleTemplate.rating), desc(RuleTemplate.id)).limit(limit)
         items = db.scalars(stmt).all()
-        return [serialize_model(t) for t in items]
+        rows = [serialize_model(t) for t in items]
+        return _attach_creator(db, rows)
     except Exception as e:
         print(f"list_templates: {e}")
         return []
@@ -75,32 +126,31 @@ def list_templates(name: Optional[str] = None, category: Optional[str] = None, l
 
 def recommend_templates_by_problem(problem_id: Optional[int] = None, limit: int = 3) -> List[Dict[str, Any]]:
     """
-    根据题目的分类、标签或输入变量结构推荐模板：
-    - 优先按 problems.category_id 与 rule_templates.category 匹配
-    - 若无匹配，则退化为按 use_count 排序的 TopN 模板
+    根据题目所属学科与章节推荐模板：
+    - 优先返回与该题目同 subject_id 的模板（含系统级 subject_id IS NULL）
+    - 若无明显匹配，则退化为按 use_count 排序的 TopN 模板
     """
     try:
         db: Session = SessionLocal()
-        category_code: Optional[str] = None
+        subject_id_val: Optional[int] = None
         if problem_id is not None:
             try:
                 pid = int(problem_id)
                 prob = db.scalars(select(Problem).where(Problem.id == pid)).first()
-                # 由于 categories.code 未在 ORM 中建模，这里暂不按 code 精确匹配，仅按 category_id 是否存在做简单区分
-                if prob and prob.category_id:
-                    category_code = str(prob.category_id)
+                if prob and prob.subject_id:
+                    subject_id_val = int(prob.subject_id)
             except ValueError:
                 pass
 
         stmt = select(RuleTemplate).where(RuleTemplate.is_active == True)  # noqa: E712
-        if category_code:
-            # 目前 category 存储为字符串，如 array/matrix/number；此处简单匹配
+        if subject_id_val is not None:
             stmt = stmt.where(
-                (RuleTemplate.category == category_code) | (RuleTemplate.category.is_(None))
+                (RuleTemplate.subject_id == subject_id_val) | (RuleTemplate.subject_id.is_(None))
             )
         stmt = stmt.order_by(desc(RuleTemplate.use_count), desc(RuleTemplate.id)).limit(limit)
         items = db.scalars(stmt).all()
-        return [serialize_model(t) for t in items]
+        rows = [serialize_model(t) for t in items]
+        return _attach_creator(db, rows)
     except Exception as e:
         print(f"recommend_templates_by_problem: {e}")
         return []
@@ -109,13 +159,14 @@ def recommend_templates_by_problem(problem_id: Optional[int] = None, limit: int 
 
 
 def get_template(tid: int) -> Optional[Dict[str, Any]]:
-    """按主键读取单条规则模板。"""
+    """按主键读取单条规则模板，附带 creator_name。"""
     try:
         db: Session = SessionLocal()
         tpl = db.scalars(select(RuleTemplate).where(RuleTemplate.id == tid)).first()
         if not tpl:
             return None
         out = serialize_model(tpl)
+        _attach_creator(db, [out])
         return out
     except Exception as e:
         print(f"get_template: {e}")
@@ -187,18 +238,16 @@ def create_validation(
     """
     try:
         db: Session = SessionLocal()
-        details_json = None
-        if result_details is not None:
-            try:
-                details_json = json.dumps(result_details, ensure_ascii=False)
-            except Exception:
-                details_json = None
-        suggestions_json = None
-        if suggestions is not None:
-            try:
-                suggestions_json = json.dumps(suggestions, ensure_ascii=False)
-            except Exception:
-                suggestions_json = None
+
+        def _to_json_value(v):
+            if v is None or isinstance(v, (dict, list)):
+                return v
+            if isinstance(v, str):
+                try:
+                    return json.loads(v) if v.strip() else None
+                except Exception:
+                    return {"raw": v}
+            return v
 
         v = RuleValidation(
             problem_id=problem_id,
@@ -207,8 +256,8 @@ def create_validation(
             status=status,
             score=score,
             result_summary=result_summary,
-            result_details=details_json,
-            suggestions=suggestions_json,
+            result_details=_to_json_value(result_details),
+            suggestions=_to_json_value(suggestions),
             validated_by=validated_by,
         )
         db.add(v)
@@ -230,6 +279,7 @@ def create_template(
     name: str,
     template_json: Any,
     category: Optional[str] = None,
+    subject_id: Optional[int] = None,
     description: Optional[str] = None,
     created_by_user_id: Optional[int] = None,
     parameters: Optional[Any] = None,
@@ -241,8 +291,11 @@ def create_template(
     try:
         db: Session = SessionLocal()
         tj = template_json
-        if not isinstance(template_json, str):
-            tj = json.dumps(template_json, ensure_ascii=False)
+        if isinstance(template_json, str):
+            try:
+                tj = json.loads(template_json) if template_json.strip() else {}
+            except json.JSONDecodeError:
+                tj = {"raw": template_json}
         cby = created_by_user_id if created_by_user_id is not None else 1
         params_val = None
         if parameters is not None:
@@ -256,6 +309,7 @@ def create_template(
         tpl = RuleTemplate(
             name=name,
             category=category or None,
+            subject_id=int(subject_id) if subject_id is not None else None,
             description=description or None,
             template_json=tj,
             created_by=cby,
@@ -284,6 +338,7 @@ def update_template(
     name: Optional[str] = None,
     template_json: Optional[Any] = None,
     category: Optional[str] = None,
+    subject_id: Optional[int] = None,
     description: Optional[str] = None,
     is_active: Optional[bool] = None,
     parameters: Optional[Any] = None,
@@ -301,12 +356,17 @@ def update_template(
             tpl.name = name
         if category is not None:
             tpl.category = category or None
+        if subject_id is not None:
+            tpl.subject_id = int(subject_id) if subject_id else None
         if description is not None:
             tpl.description = description or None
         if template_json is not None:
             tj = template_json
-            if not isinstance(template_json, str):
-                tj = json.dumps(template_json, ensure_ascii=False)
+            if isinstance(template_json, str):
+                try:
+                    tj = json.loads(template_json) if template_json.strip() else {}
+                except json.JSONDecodeError:
+                    tj = {"raw": template_json}
             tpl.template_json = tj
         if is_active is not None:
             tpl.is_active = bool(is_active)
@@ -466,16 +526,16 @@ def add_or_update_similarity(
                 RuleSimilarity.similarity_type == similarity_type,
             )
         ).first()
-        details_json = comparison_details
-        if details_json is not None and not isinstance(details_json, str):
+        details_val = comparison_details
+        if isinstance(details_val, str):
             try:
-                details_json = json.dumps(details_json, ensure_ascii=False)
+                details_val = json.loads(details_val) if details_val.strip() else None
             except Exception:
-                details_json = None
+                details_val = {"raw": details_val}
         score = max(0.0, min(1.0, float(similarity_score)))
         if existing:
             existing.similarity_score = score
-            existing.comparison_details = details_json
+            existing.comparison_details = details_val
             existing.computed_at = datetime.utcnow()
         else:
             rec = RuleSimilarity(
@@ -483,7 +543,7 @@ def add_or_update_similarity(
                 problem_id_2=p2,
                 similarity_type=similarity_type,
                 similarity_score=score,
-                comparison_details=details_json,
+                comparison_details=details_val,
             )
             db.add(rec)
         db.commit()
@@ -533,9 +593,46 @@ def create_version(
     change_summary: Optional[str] = None,
     version_name: Optional[str] = None,
 ) -> Optional[int]:
-    """为指定题目创建一条规则版本快照。"""
+    """为指定题目创建一条规则版本快照。
+
+    行为：
+    - 先把 rule_json 规范化成字符串，并计算 sha256 作为 ``rule_hash``
+    - 若该题目已存在最近一版且其 ``rule_hash`` 与本次完全一致，则 **跳过插入**，
+      直接返回上一版的 id（避免产生没有实际变化的冗余历史）
+    - 否则在 ``rule_versions`` 写入一条新记录；``version_number`` = 该题目
+      当前 max(version_number) + 1
+    - 若调用方未显式传 ``version_name``，则存 NULL（不再默认填成 ``v{N}``，
+      避免和 ``version_number`` 的视觉冗余）
+
+    返回值：
+    - 成功新增：新版本的 id
+    - 命中去重：**上一版**的 id（语义上：该快照对应的版本记录）
+    - 失败：None
+    """
     try:
         db: Session = SessionLocal()
+
+        # 规范化为 dict（写库），同时生成稳定字符串用于计算 hash
+        if isinstance(rule_json, str):
+            try:
+                rule_obj = json.loads(rule_json) if rule_json.strip() else {}
+            except json.JSONDecodeError:
+                rule_obj = {"raw": rule_json}
+        else:
+            rule_obj = rule_json or {}
+        payload_for_hash = json.dumps(rule_obj, ensure_ascii=False, sort_keys=True)
+        rule_hash = hashlib.sha256(payload_for_hash.encode("utf-8")).hexdigest()
+
+        # 同内容去重：若上一版 hash 完全一致，直接返回那一版的 id
+        last_row = db.execute(
+            select(RuleVersion.id, RuleVersion.rule_hash)
+            .where(RuleVersion.problem_id == problem_id)
+            .order_by(desc(RuleVersion.version_number), desc(RuleVersion.id))
+            .limit(1)
+        ).first()
+        if last_row and last_row[1] and last_row[1] == rule_hash:
+            return int(last_row[0])
+
         # 计算下一个版本号
         max_ver = db.scalar(
             select(func.coalesce(func.max(RuleVersion.version_number), 0)).where(
@@ -544,19 +641,14 @@ def create_version(
         )
         next_ver = int(max_ver or 0) + 1
 
-        if isinstance(rule_json, str):
-            payload = rule_json
-        else:
-            payload = json.dumps(rule_json, ensure_ascii=False)
-        rule_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        vname = version_name or f"v{next_ver}"
         ctype = change_type or "minor"
+        vname = version_name or None  # 不再默认填 "vN"，留给用户自定义
 
         rv = RuleVersion(
             problem_id=problem_id,
             version_number=next_ver,
             version_name=vname,
-            rule_json=payload,
+            rule_json=rule_obj,
             rule_hash=rule_hash,
             change_summary=change_summary or "",
             change_type=ctype,

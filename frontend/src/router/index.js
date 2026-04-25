@@ -7,7 +7,6 @@ import LoginView from '@/views/LoginView.vue';
 
 // 题目与规则
 import ProblemParseView from '@/views/problem/ProblemParseView.vue';
-import ProblemDetailView from '@/views/problem/ProblemDetailView.vue';
 import MyDraftsView from '@/views/problem/MyDraftsView.vue';
 import ProblemBatchImportView from '@/views/problem/ProblemBatchImportView.vue';
 // 规则模板
@@ -26,6 +25,8 @@ import ProfileView from '@/views/system/ProfileView.vue';
 import HelpView from '@/views/system/HelpView.vue';
 import SystemConfigsView from '@/views/system/SystemConfigsView.vue';
 import AdminUsersView from '@/views/system/AdminUsersView.vue';
+import SubjectsView from '@/views/system/SubjectsView.vue';
+import ChaptersView from '@/views/system/ChaptersView.vue';
 
 const routes = [
   {
@@ -73,7 +74,7 @@ const routes = [
       {
         path: 'problems/:id',
         name: 'problemDetail',
-        component: ProblemDetailView,
+        component: () => import('@/views/problem/ProblemDetailView.vue'),
         meta: { title: '规则详情' },
       },
       // ---------- 规则模板 ----------
@@ -139,6 +140,18 @@ const routes = [
         name: 'adminUsers',
         component: AdminUsersView,
         meta: { title: '用户管理' },
+      },
+      {
+        path: 'system/subjects',
+        name: 'subjects',
+        component: SubjectsView,
+        meta: { title: '学科管理' },
+      },
+      {
+        path: 'system/chapters',
+        name: 'chapters',
+        component: ChaptersView,
+        meta: { title: '章节 / 知识点' },
       },
       {
         path: 'system/configs',

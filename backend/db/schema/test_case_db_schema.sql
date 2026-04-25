@@ -1,33 +1,33 @@
--- ============================================================
--- 控制台编程题输入约束解析与测试用例规则生成系统 - 数据库结构（可执行版本）
--- 说明：与 docs/database_schema_full.sql 一致，建议在 Navicat 等工具中执行本文件。
--- ============================================================
-
 SET NAMES utf8mb4;
 SET FOREIGN_KEY_CHECKS = 0;
 
 -- 为安全起见，执行前请确认是在目标库中。
-
+-- 兼容老库：本脚本会先 DROP 所有当前架构使用的表，以及历史遗留表
+-- （test_cases / test_case_sets / categories / user_favorites），
+-- 从而保证库内不残留任何旧表与「测试用例数据」表。
 DROP TABLE IF EXISTS `test_case_sets`;
 DROP TABLE IF EXISTS `test_cases`;
+DROP TABLE IF EXISTS `user_favorites`;
 DROP TABLE IF EXISTS `system_configs`;
 DROP TABLE IF EXISTS `parsing_logs`;
-DROP TABLE IF EXISTS `user_favorites`;
 DROP TABLE IF EXISTS `operation_logs`;
 DROP TABLE IF EXISTS `rule_similarities`;
 DROP TABLE IF EXISTS `rule_validations`;
 DROP TABLE IF EXISTS `rule_templates`;
-DROP TABLE IF EXISTS `rule_comments`;
 DROP TABLE IF EXISTS `rule_versions`;
 DROP TABLE IF EXISTS `problem_tags`;
 DROP TABLE IF EXISTS `problems`;
 DROP TABLE IF EXISTS `tags`;
+DROP TABLE IF EXISTS `chapters`;
+DROP TABLE IF EXISTS `subject_leads`;
+DROP TABLE IF EXISTS `subjects`;
 DROP TABLE IF EXISTS `categories`;
 DROP TABLE IF EXISTS `user_roles`;
 DROP TABLE IF EXISTS `roles`;
 DROP TABLE IF EXISTS `users`;
 
--- 下面为完整建表语句，内容来自 docs/database_schema_full.sql
+-- 注：旧版 user_favorites（用户收藏）与 categories（题目分类）已删除/迁移，
+-- 当前架构使用 subjects + chapters 两层组织题目。
 
 -- ----------------------------
 -- 1. 用户与权限
@@ -51,7 +51,7 @@ CREATE TABLE `users` (
 
 CREATE TABLE `roles` (
   `id` int NOT NULL AUTO_INCREMENT COMMENT '角色主键ID',
-  `name` varchar(50) NOT NULL COMMENT '角色标识，如 admin/teacher',
+  `name` varchar(50) NOT NULL COMMENT '角色标识：admin/course_lead/teacher',
   `description` varchar(200) DEFAULT NULL COMMENT '角色说明',
   `created_at` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   PRIMARY KEY (`id`),
@@ -71,28 +71,62 @@ CREATE TABLE `user_roles` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户-角色关联表';
 
 -- ----------------------------
--- 2. 分类与标签
+-- 2. 学科与章节
 -- ----------------------------
-CREATE TABLE `categories` (
-  `id` int NOT NULL AUTO_INCREMENT COMMENT '分类主键ID',
-  `name` varchar(100) NOT NULL COMMENT '分类名称',
-  `description` text COMMENT '分类描述',
-  `parent_id` int DEFAULT NULL COMMENT '父分类ID，NULL 表示顶级',
+CREATE TABLE `subjects` (
+  `id` int NOT NULL AUTO_INCREMENT COMMENT '学科主键ID',
+  `code` varchar(50) DEFAULT NULL COMMENT '学科编码（可选，方便外部系统对接）',
+  `name` varchar(100) NOT NULL COMMENT '学科名称，如「数据结构」',
+  `description` text COMMENT '学科描述',
+  `sort_order` int DEFAULT 0 COMMENT '显示排序',
+  `is_active` tinyint(1) DEFAULT 1 COMMENT '是否启用',
+  `created_by` int DEFAULT NULL COMMENT '创建人用户ID（一般为 admin）',
+  `created_at` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近更新时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_subject_name` (`name`),
+  KEY `idx_subject_code` (`code`),
+  KEY `idx_subject_active` (`is_active`),
+  CONSTRAINT `fk_subj_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='学科目录表';
+
+CREATE TABLE `subject_leads` (
+  `id` int NOT NULL AUTO_INCREMENT COMMENT '学科-课程负责人关系ID',
+  `subject_id` int NOT NULL COMMENT '学科ID',
+  `user_id` int NOT NULL COMMENT '用户ID（角色应为 course_lead）',
+  `granted_by` int DEFAULT NULL COMMENT '授权人（一般为 admin）',
+  `granted_at` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '授权时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_subject_user` (`subject_id`,`user_id`),
+  KEY `idx_lead_user` (`user_id`),
+  CONSTRAINT `fk_sl_subject` FOREIGN KEY (`subject_id`) REFERENCES `subjects` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_sl_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_sl_granted_by` FOREIGN KEY (`granted_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='学科-课程负责人授权表';
+
+CREATE TABLE `chapters` (
+  `id` int NOT NULL AUTO_INCREMENT COMMENT '章节/知识点主键ID',
+  `subject_id` int NOT NULL COMMENT '所属学科ID',
+  `name` varchar(100) NOT NULL COMMENT '章节/知识点名称',
+  `description` text COMMENT '描述',
+  `parent_id` int DEFAULT NULL COMMENT '父节点ID，NULL 表示学科下的顶级章节',
   `path` varchar(500) DEFAULT NULL COMMENT '路径如 /1/3/5/，便于一次查询子树',
   `level` int DEFAULT 0 COMMENT '层级深度，从0开始',
-  `sort_order` int DEFAULT 0 COMMENT '显示排序',
-  `is_active` tinyint(1) DEFAULT 1 COMMENT '是否启用：1=启用，0=停用',
+  `sort_order` int DEFAULT 0 COMMENT '同级排序',
+  `is_active` tinyint(1) DEFAULT 1 COMMENT '是否启用',
   `created_by` int DEFAULT NULL COMMENT '创建人用户ID',
   `created_at` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近更新时间',
   PRIMARY KEY (`id`),
-  KEY `idx_parent_id` (`parent_id`),
-  KEY `idx_path` (`path`(255)),
-  KEY `idx_level` (`level`),
-  KEY `idx_is_active` (`is_active`),
-  CONSTRAINT `fk_cat_parent` FOREIGN KEY (`parent_id`) REFERENCES `categories` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `fk_cat_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='题目分类表(树形)';
+  KEY `idx_chap_subject` (`subject_id`),
+  KEY `idx_chap_parent` (`parent_id`),
+  KEY `idx_chap_path` (`path`(255)),
+  KEY `idx_chap_level` (`level`),
+  KEY `idx_chap_active` (`is_active`),
+  CONSTRAINT `fk_chap_subject` FOREIGN KEY (`subject_id`) REFERENCES `subjects` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_chap_parent` FOREIGN KEY (`parent_id`) REFERENCES `chapters` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_chap_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='章节/知识点表(树形，归属于某个学科)';
 
 CREATE TABLE `tags` (
   `id` int NOT NULL AUTO_INCREMENT COMMENT '标签主键ID',
@@ -122,7 +156,8 @@ CREATE TABLE `problems` (
   `sample_output` text COMMENT '样例输出',
   `rule_json` json DEFAULT NULL COMMENT '当前生效的规则 JSON',
   `rule_version` int DEFAULT 1 COMMENT '当前规则版本号',
-  `category_id` int DEFAULT NULL COMMENT '所属分类ID',
+  `subject_id` int DEFAULT NULL COMMENT '所属学科ID（强约束建议非空）',
+  `chapter_id` int DEFAULT NULL COMMENT '所属章节/知识点ID',
   `difficulty` enum('easy','medium','hard') DEFAULT 'medium' COMMENT '难度等级',
   `complexity_score` decimal(3,2) DEFAULT 0.00 COMMENT '复杂度评分 0-5',
   `status` enum('draft','under_review','published','archived') DEFAULT 'draft' COMMENT '状态：草稿/审核中/已发布/已归档',
@@ -135,14 +170,16 @@ CREATE TABLE `problems` (
   `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近更新时间',
   `is_active` tinyint(1) DEFAULT 1 COMMENT '是否有效：1=有效，0=逻辑删除',
   PRIMARY KEY (`id`),
-  KEY `idx_category_id` (`category_id`),
+  KEY `idx_subject_id` (`subject_id`),
+  KEY `idx_chapter_id` (`chapter_id`),
   KEY `idx_difficulty` (`difficulty`),
   KEY `idx_status` (`status`),
   KEY `idx_visibility` (`visibility`),
   KEY `idx_created_by` (`created_by`),
   KEY `idx_published_at` (`published_at`),
   FULLTEXT KEY `ft_title_desc` (`title`,`description`),
-  CONSTRAINT `fk_prob_category` FOREIGN KEY (`category_id`) REFERENCES `categories` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_prob_subject` FOREIGN KEY (`subject_id`) REFERENCES `subjects` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_prob_chapter` FOREIGN KEY (`chapter_id`) REFERENCES `chapters` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_prob_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE RESTRICT,
   CONSTRAINT `fk_prob_updated_by` FOREIGN KEY (`updated_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_prob_published_by` FOREIGN KEY (`published_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
@@ -186,27 +223,6 @@ CREATE TABLE `rule_versions` (
   CONSTRAINT `fk_rv_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='规则版本表';
 
-CREATE TABLE `rule_comments` (
-  `id` int NOT NULL AUTO_INCREMENT COMMENT '规则评论主键ID',
-  `problem_id` int NOT NULL COMMENT '关联题目ID',
-  `rule_version_id` int DEFAULT NULL COMMENT '关联规则版本ID',
-  `parent_id` int DEFAULT NULL COMMENT '父评论ID，用于回复',
-  `content` text NOT NULL COMMENT '评论内容',
-  `comment_type` enum('general','suggestion','issue') DEFAULT 'general' COMMENT '评论类型：普通/建议/问题',
-  `created_by` int NOT NULL COMMENT '评论人用户ID',
-  `created_at` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '评论创建时间',
-  `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近更新时间',
-  PRIMARY KEY (`id`),
-  KEY `idx_problem_id` (`problem_id`),
-  KEY `idx_rule_version_id` (`rule_version_id`),
-  KEY `idx_parent_id` (`parent_id`),
-  KEY `idx_created_at` (`created_at`),
-  CONSTRAINT `fk_rc_problem` FOREIGN KEY (`problem_id`) REFERENCES `problems` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_rc_version` FOREIGN KEY (`rule_version_id`) REFERENCES `rule_versions` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_rc_parent` FOREIGN KEY (`parent_id`) REFERENCES `rule_comments` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_rc_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE RESTRICT
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='规则评论表';
-
 -- ----------------------------
 -- 5. 规则模板
 -- ----------------------------
@@ -214,7 +230,8 @@ CREATE TABLE `rule_templates` (
   `id` int NOT NULL AUTO_INCREMENT COMMENT '规则模板主键ID',
   `name` varchar(100) NOT NULL COMMENT '模板名称',
   `description` text COMMENT '模板描述与适用场景',
-  `category` varchar(50) DEFAULT NULL COMMENT '模板分类，如 array/matrix/string',
+  `category` varchar(50) DEFAULT NULL COMMENT '模板分类码，如 array/matrix/string（结构标签，仅作模板筛选用）',
+  `subject_id` int DEFAULT NULL COMMENT '所属学科ID；NULL 表示系统级模板，所有学科可见',
   `template_json` json NOT NULL COMMENT '模板规则 JSON（可参数化）',
   `parameters` json DEFAULT NULL COMMENT '模板参数定义 JSON',
   `usage_example` text COMMENT '使用示例说明',
@@ -227,10 +244,12 @@ CREATE TABLE `rule_templates` (
   `created_at` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近更新时间',
   PRIMARY KEY (`id`),
-  KEY `idx_category` (`category`),
-  KEY `idx_use_count` (`use_count`),
-  KEY `idx_rating` (`rating`),
-  KEY `idx_is_active` (`is_active`),
+  KEY `idx_tpl_category` (`category`),
+  KEY `idx_tpl_subject` (`subject_id`),
+  KEY `idx_tpl_use_count` (`use_count`),
+  KEY `idx_tpl_rating` (`rating`),
+  KEY `idx_tpl_active` (`is_active`),
+  CONSTRAINT `fk_rt_subject` FOREIGN KEY (`subject_id`) REFERENCES `subjects` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_rt_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='规则模板表';
 
@@ -241,11 +260,11 @@ CREATE TABLE `rule_validations` (
   `id` int NOT NULL AUTO_INCREMENT COMMENT '规则校验记录主键ID',
   `problem_id` int NOT NULL COMMENT '被校验的题目ID',
   `rule_version_id` int DEFAULT NULL COMMENT '被校验的规则版本ID',
-  `validation_type` enum('completeness','consistency','conflict','similarity') NOT NULL COMMENT '校验类型',
+  `validation_type` enum('completeness','consistency','conflict','similarity','llm') NOT NULL COMMENT '校验类型',
   `validator_name` varchar(100) DEFAULT NULL COMMENT '校验器名称',
   `status` enum('passed','failed','warning') NOT NULL COMMENT '校验结果状态',
-  `score` decimal(3,2) DEFAULT 0.00 COMMENT '本次校验得分',
-  `result_summary` text COMMENT '结果摘要',
+  `score` decimal(5,2) DEFAULT 0.00 COMMENT '本次校验得分',
+  `result_summary` varchar(500) DEFAULT NULL COMMENT '结果摘要',
   `result_details` json DEFAULT NULL COMMENT '详细结果 JSON',
   `suggestions` json DEFAULT NULL COMMENT '改进建议 JSON',
   `auto_fix_available` tinyint(1) DEFAULT 0 COMMENT '是否支持自动修复',
@@ -280,14 +299,14 @@ CREATE TABLE `rule_similarities` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='规则相似度表';
 
 -- ----------------------------
--- 7. 审计与个性化
+-- 7. 审计与日志（操作日志整合到用户管理模块）
 -- ----------------------------
 CREATE TABLE `operation_logs` (
   `id` bigint NOT NULL AUTO_INCREMENT COMMENT '操作日志主键ID',
   `user_id` int DEFAULT NULL COMMENT '执行操作的用户ID',
   `session_id` varchar(128) DEFAULT NULL COMMENT '会话ID',
   `action` varchar(100) NOT NULL COMMENT '操作类型标识',
-  `target_type` varchar(50) NOT NULL COMMENT '目标类型：problem/rule/template',
+  `target_type` varchar(50) NOT NULL COMMENT '目标类型：problem/rule/template/subject/chapter/user/system',
   `target_id` int DEFAULT NULL COMMENT '目标ID',
   `method` varchar(10) DEFAULT NULL COMMENT 'HTTP 方法，如 GET/POST',
   `url` varchar(500) DEFAULT NULL COMMENT '请求URL',
@@ -305,21 +324,6 @@ CREATE TABLE `operation_logs` (
   KEY `idx_ip_address` (`ip_address`),
   CONSTRAINT `fk_ol_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='操作日志表';
-
-CREATE TABLE `user_favorites` (
-  `id` int NOT NULL AUTO_INCREMENT COMMENT '收藏主键ID',
-  `user_id` int NOT NULL COMMENT '用户ID',
-  `target_type` enum('problem','template','category') NOT NULL COMMENT '收藏目标类型',
-  `target_id` int NOT NULL COMMENT '收藏目标ID',
-  `folder_name` varchar(100) DEFAULT 'default' COMMENT '收藏夹名称',
-  `notes` text COMMENT '备注说明',
-  `created_at` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '收藏时间',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_user_target` (`user_id`,`target_type`,`target_id`),
-  KEY `idx_user_folder` (`user_id`,`folder_name`),
-  KEY `idx_target` (`target_type`,`target_id`),
-  CONSTRAINT `fk_uf_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户收藏表';
 
 -- ----------------------------
 -- 8. 解析与配置
@@ -364,38 +368,6 @@ CREATE TABLE `system_configs` (
   CONSTRAINT `fk_sc_updated_by` FOREIGN KEY (`updated_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='系统配置表';
 
--- ----------------------------
--- 9. 预留：测试用例（与现有或外部模块对接）
--- ----------------------------
-CREATE TABLE `test_cases` (
-  `id` int NOT NULL AUTO_INCREMENT COMMENT '测试用例主键ID',
-  `title` varchar(255) DEFAULT NULL COMMENT '测试用例标题',
-  `description` text COMMENT '测试用例描述',
-  `input_data` json NOT NULL COMMENT '输入数据 JSON',
-  `expected_output` json NOT NULL COMMENT '期望输出 JSON',
-  `test_type` varchar(50) DEFAULT NULL COMMENT '用例类型，如 normal/boundary/error',
-  `tags` json DEFAULT NULL COMMENT '用例标签 JSON',
-  `difficulty` varchar(20) DEFAULT 'medium' COMMENT '用例难度',
-  `is_active` tinyint(1) DEFAULT 1 COMMENT '是否有效',
-  `created_by` varchar(100) DEFAULT NULL COMMENT '创建人标识（预留，与现有系统兼容）',
-  `created_at` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-  `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近更新时间',
-  PRIMARY KEY (`id`),
-  KEY `idx_test_type` (`test_type`),
-  KEY `idx_difficulty` (`difficulty`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='测试用例表(预留)';
 
-CREATE TABLE `test_case_sets` (
-  `id` int NOT NULL AUTO_INCREMENT COMMENT '题目-用例关联主键ID',
-  `problem_id` int NOT NULL COMMENT '题目ID',
-  `test_case_id` int NOT NULL COMMENT '测试用例ID',
-  `created_at` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '关联创建时间',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_problem_testcase` (`problem_id`,`test_case_id`),
-  KEY `idx_test_case_id` (`test_case_id`),
-  CONSTRAINT `fk_tcs_problem` FOREIGN KEY (`problem_id`) REFERENCES `problems` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_tcs_testcase` FOREIGN KEY (`test_case_id`) REFERENCES `test_cases` (`id`) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='题目-测试用例关联表(预留)';
 
 SET FOREIGN_KEY_CHECKS = 1;
-

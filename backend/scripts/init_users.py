@@ -1,7 +1,7 @@
 """
 初始化用户与角色（与 test_case_db_schema 一致）
 
-- 若 roles 表为空，插入 admin/teacher/assistant/student。
+- 若 roles 表缺少必要角色，插入 admin / course_lead / teacher 三行。
 - 若用户不存在，插入用户并写入 user_roles；若存在则仅将明文密码更新为哈希。
 - users 表字段：username, email, password_hash, real_name, status（无 role/is_active）。
 """
@@ -19,15 +19,19 @@ from werkzeug.security import generate_password_hash
 
 
 # 角色名与默认用户（每个用户需有唯一 email）
+# 当前架构仅保留三类角色：
+#   admin       系统管理员
+#   course_lead 课程负责人（学科组织维护、命题与审核）
+#   teacher     普通老师（在已有章节下出题）
 DEFAULT_ROLES = [
     ('admin', '系统管理员'),
-    ('teacher', '教师'),
-    ('assistant', '助教'),
-    ('student', '学生'),
+    ('course_lead', '课程负责人'),
+    ('teacher', '普通老师'),
 ]
 
 DEFAULT_USERS = [
     {'username': 'admin', 'password': 'admin123', 'real_name': '系统管理员', 'email': 'admin@test.local', 'role': 'admin'},
+    {'username': 'lead1', 'password': 'lead123', 'real_name': '课程负责人1', 'email': 'lead1@test.local', 'role': 'course_lead'},
     {'username': 'teacher1', 'password': 'teacher123', 'real_name': '教师1', 'email': 'teacher1@test.local', 'role': 'teacher'},
     {'username': 'teacher2', 'password': 'teacher123', 'real_name': '教师2', 'email': 'teacher2@test.local', 'role': 'teacher'},
 ]

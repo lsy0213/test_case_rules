@@ -54,13 +54,49 @@ class UserRole(Base):
     created_at: datetime = Column(DateTime, default=datetime.utcnow)
 
 
-class Category(Base):
-    __tablename__ = "categories"
+# ---------------------------------------------------------------------------
+# 学科与章节
+# ---------------------------------------------------------------------------
+
+
+class Subject(Base):
+    """学科目录表（admin 维护）。"""
+
+    __tablename__ = "subjects"
 
     id: int = Column(Integer, primary_key=True, autoincrement=True)
+    code: Optional[str] = Column(String(50))
+    name: str = Column(String(100), unique=True, nullable=False)
+    description: Optional[str] = Column(Text)
+    sort_order: int = Column(Integer, default=0)
+    is_active: bool = Column(Boolean, default=True)
+    created_by: Optional[int] = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    created_at: datetime = Column(DateTime, default=datetime.utcnow)
+    updated_at: datetime = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class SubjectLead(Base):
+    """学科 ↔ 课程负责人授权（admin 配置）。"""
+
+    __tablename__ = "subject_leads"
+
+    id: int = Column(Integer, primary_key=True, autoincrement=True)
+    subject_id: int = Column(Integer, ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False)
+    user_id: int = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    granted_by: Optional[int] = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    granted_at: datetime = Column(DateTime, default=datetime.utcnow)
+
+
+class Chapter(Base):
+    """章节/知识点表（树形，归属于某个学科）。"""
+
+    __tablename__ = "chapters"
+
+    id: int = Column(Integer, primary_key=True, autoincrement=True)
+    subject_id: int = Column(Integer, ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False)
     name: str = Column(String(100), nullable=False)
     description: Optional[str] = Column(Text)
-    parent_id: Optional[int] = Column(Integer, ForeignKey("categories.id", ondelete="SET NULL"))
+    parent_id: Optional[int] = Column(Integer, ForeignKey("chapters.id", ondelete="SET NULL"))
     path: Optional[str] = Column(String(500))
     level: int = Column(Integer, default=0)
     sort_order: int = Column(Integer, default=0)
@@ -104,7 +140,8 @@ class Problem(Base):
     sample_output: Optional[str] = Column(Text)
     rule_json = Column(JSON)
     rule_version: int = Column(Integer, default=1)
-    category_id: Optional[int] = Column(Integer, ForeignKey("categories.id"))
+    subject_id: Optional[int] = Column(Integer, ForeignKey("subjects.id", ondelete="SET NULL"))
+    chapter_id: Optional[int] = Column(Integer, ForeignKey("chapters.id", ondelete="SET NULL"))
     difficulty: str = Column(Enum("easy", "medium", "hard"), default="medium")
     complexity_score = Column(DECIMAL(3, 2), default=0.00)
     status: str = Column(
@@ -151,6 +188,7 @@ class RuleTemplate(Base):
     name: str = Column(String(100), nullable=False)
     description: Optional[str] = Column(Text)
     category: Optional[str] = Column(String(50))
+    subject_id: Optional[int] = Column(Integer, ForeignKey("subjects.id", ondelete="SET NULL"))
     template_json = Column(JSON, nullable=False)
     parameters = Column(JSON)
     usage_example: Optional[str] = Column(Text)
@@ -184,7 +222,7 @@ class RuleValidation(Base):
     problem_id: int = Column(Integer, ForeignKey("problems.id"), nullable=False)
     rule_version_id: Optional[int] = Column(Integer, ForeignKey("rule_versions.id"))
     validation_type: str = Column(
-        Enum("completeness", "consistency", "conflict", "similarity", "logic", "llm"),
+        Enum("completeness", "consistency", "conflict", "similarity", "llm"),
         nullable=False,
     )
     status: str = Column(
@@ -249,4 +287,3 @@ class SystemConfig(Base):
     is_public: bool = Column(Boolean, default=False)
     updated_by: Optional[int] = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
     updated_at: datetime = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-

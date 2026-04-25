@@ -1,20 +1,17 @@
-# core/parsing/pipeline.py
 """
-题目解析单入口：jieba → HanLP → 正则 → 合并三元组 → M3E → parsing_steps。
-
-重型实现拆在 nlp_backend（模型）与 regex/（规则引擎）。
+题目解析单入口：预处理(jieba 元数据) → 槽位填充 → 约束/表达式 → M3E → 评分与 LLM 路由。
 """
 from __future__ import annotations
 
+import time
 from typing import Any, Dict, List, Tuple
 
-from core.parsing.nlp_backend import (
-    jieba_preprocess,
-    m3e_match_constraints,
-    triplets_fallback_regex,
-    triplets_from_hanlp,
-)
-from core.parsing.regex_engine import RegexRuleEngine
+from core.parsing.constraint_extractor import ConstraintExtractor
+from core.parsing.hybrid_merge import merge_input_spec_branches
+from core.parsing.preprocessor import preprocess_text_for_steps
+from core.parsing.llm_router import execute_llm_strategy
+from core.parsing.scorer import calculate_slot_confidence
+from core.parsing.slot_filling import SlotFillingEngine
 
 # ---------------------------------------------------------------------------
 # 规则骨架
@@ -32,11 +29,12 @@ def normalize_description(text: str) -> str:
     return raw_desc
 
 
+# 创建基础规则框架
 def create_rule_shell(
     title: str,
     text: str,
     solution_language: str,
-    engine: RegexRuleEngine,
+    engine: SlotFillingEngine,
 ) -> Dict[str, Any]:
     """构建除 input_spec / constraints / hybrid_meta / parsing_steps 外的规则字典。"""
     problem_id = engine.make_problem_id(title + text)
@@ -72,96 +70,72 @@ def load_nlp_settings() -> Tuple[Dict[str, Any], Dict[str, Any]]:
         return NLP_CONFIG, HYBRID_NLP_CONFIG
     except Exception:
         return {"use_jieba": True}, {
-            "enable_hanlp": True,
             "enable_m3e": True,
+            "enable_hybrid_parallel_input_spec": True,
         }
 
 
 # ---------------------------------------------------------------------------
-# jieba / HanLP / M3E 阶段
+# jieba / M3E 阶段
 # ---------------------------------------------------------------------------
 
 
 def stage_jieba_meta(text: str, use_jieba: bool) -> Dict[str, Any]:
     if not use_jieba:
         return {}
-    return jieba_preprocess(text)
+    from core.parsing.preprocessor import jieba_preprocess_meta
+
+    return jieba_preprocess_meta(text)
 
 
-def stage_hanlp_triplets(
-    text: str, enable_hanlp: bool
-) -> Tuple[List[Dict[str, Any]], str]:
-    """返回 (triplets, hanlp_note)。"""
-    if enable_hanlp:
-        triplets, hanlp_err = triplets_from_hanlp(text)
-        note = hanlp_err or ""
-        if not triplets:
-            triplets = triplets_fallback_regex(text)
-            note = (note or "") + ";fallback_regex"
-        return triplets, note
-    return triplets_fallback_regex(text), "hanlp_disabled_config"
-
-
+# ---------------------------------------------------------------------------
+# M3E 匹配
+# ---------------------------------------------------------------------------
 def stage_m3e_result(
     text: str,
     enable_m3e: bool,
     templates: Any,
     threshold: float,
 ) -> Dict[str, Any]:
-    if not enable_m3e:
-        return {"available": False, "skipped": True}
-    return m3e_match_constraints(
+    if not enable_m3e: # 如果未启用 M3E
+        return {"available": False, "skipped": True} # 返回不可用和跳过
+    return ConstraintExtractor().m3e_match_constraints(
         text,
-        templates=templates,
-        threshold=float(threshold),
+        templates=templates, # M3E 模板
+        threshold=float(threshold), # M3E 相似度阈值
     )
 
 
+def _m3e_text_scope(full_text: str, hybrid_cfg: Dict[str, Any]) -> str:
+    """M3E 编码用文本：默认可仅为「输入格式」段，避免整篇 Markdown/样例拖慢。"""
+    src = full_text or ""
+    if not hybrid_cfg.get("m3e_use_input_section_only", True):
+        return src
+    try:
+        from core.parsing.preprocessor import extract_input_format_section_text
+
+        scoped = extract_input_format_section_text(src) or ""
+        if scoped.strip():
+            return scoped.strip()
+    except Exception:
+        pass
+    return src
+
+
+def _cap_m3e_chars(s: str, max_chars: int = 8000) -> str:
+    if len(s) <= max_chars:
+        return s
+    return s[:max_chars]
+
+
 # ---------------------------------------------------------------------------
-# 三元组与 M3E 写入 rule
+# M3E 写入 rule
 # ---------------------------------------------------------------------------
 
 
-def merge_hanlp_triplets_into_input_spec(
-    rule: Dict[str, Any], triplets: List[Dict[str, Any]]
-) -> None:
-    """将 HanLP/正则 fallback 三元组合并进 rule['input_spec']（不覆盖已有变量名）。"""
-    parsed_names = set()
-    for spec in rule.get("input_spec", []) or []:
-        for v in spec.get("variables", []) or []:
-            n = v.get("name")
-            if n:
-                parsed_names.add(n)
-
-    line_base = len(rule.get("input_spec", []) or []) + 1
-    added = 0
-    for t in triplets or []:
-        name = t.get("variable")
-        if not name or name in parsed_names:
-            continue
-        typ = t.get("type") or "int"
-        rh = t.get("range_hint")
-        var_obj: Dict[str, Any] = {
-            "name": name,
-            "type": typ if typ in ("int", "float", "string") else "int",
-            "description": f"混合解析({t.get('source', 'hybrid')})",
-        }
-        if rh and ".." in str(rh):
-            try:
-                lo, hi = str(rh).split("..", 1)
-                var_obj["range"] = [int(float(lo)), int(float(hi))]
-            except Exception:
-                pass
-        rule.setdefault("input_spec", []).append(
-            {
-                "line": line_base + added,
-                "variables": [var_obj],
-            }
-        )
-        parsed_names.add(name)
-        added += 1
-
-
+# ---------------------------------------------------------------------------
+# 将 M3E 命中追加到约束列表
+# ---------------------------------------------------------------------------
 def append_m3e_constraint_lines(rule: Dict[str, Any], m3e_out: Dict[str, Any]) -> None:
     """
     将 M3E 命中追加到 rule['constraints']（默认关闭，见 HYBRID_NLP_CONFIG['m3e_append_to_constraints']）。
@@ -215,12 +189,16 @@ def summarize_variables_from_rule(rule: Dict[str, Any]) -> Tuple[
     return variable_list, type_mapping, range_mapping
 
 
+# ---------------------------------------------------------------------------
+# 构建解析步骤
+# ---------------------------------------------------------------------------
 def build_parsing_steps(
     rule: Dict[str, Any],
-    engine: RegexRuleEngine,
     expression_constraints: List[Dict[str, Any]],
     cleaned_text: str,
     tokens: List[str],
+    confidence: float,
+    llm_strategy: str = "",
 ) -> Tuple[List[Dict[str, Any]], float]:
     """填充 rule['parsing_steps'] 与 rule['confidence']。"""
     variable_list, type_mapping, range_mapping = summarize_variables_from_rule(rule)
@@ -232,7 +210,6 @@ def build_parsing_steps(
                 for ec in expression_constraints
             ]
         )
-    confidence = engine.compute_confidence(rule)
     hybrid = rule.get("hybrid_meta") or {}
     steps: List[Dict[str, Any]] = [
         {
@@ -249,12 +226,12 @@ def build_parsing_steps(
         },
         {
             "step": "变量识别",
-            "description": "正则主通道 + HanLP/正则补充三元组",
+            "description": "启发式槽位填充 + 句法/正则增强分支合并（见 hybrid_meta.input_spec_merge）",
             "data": {"variables": variable_list},
         },
         {
             "step": "数据类型识别",
-            "description": "关键词与 HanLP 词性/依存启发式",
+            "description": "关键词与槽位填充启发式",
             "data": {"type_mapping": type_mapping},
         },
         {
@@ -269,11 +246,8 @@ def build_parsing_steps(
         },
         {
             "step": "混合解析摘要",
-            "description": "HanLP 三元组与 M3E 命中",
+            "description": "M3E 模板相似度命中（可选）",
             "data": {
-                "hanlp_triplets": (hybrid.get("hanlp") or {}).get("triplets", [])[
-                    :20
-                ],
                 "m3e": hybrid.get("m3e"),
             },
         },
@@ -283,6 +257,21 @@ def build_parsing_steps(
             "data": {"confidence": confidence},
         },
     ]
+    if llm_strategy:
+        llm_desc = {
+            "bypass_llm": "置信度高，跳过 LLM。",
+            "bypass_llm_structured": "结构完整（变量/format/表达式约束齐全），跳过 LLM。",
+            "llm_repaired": "中等置信度，LLM 已修复草稿。",
+            "llm_generated": "低置信度，LLM 已全量生成。",
+            "llm_disabled": "LLM 未启用，返回规则解析结果。",
+        }.get(llm_strategy, f"LLM策略: {llm_strategy}")
+        steps.append(
+            {
+                "step": "LLM调度",
+                "description": llm_desc,
+                "data": {"strategy": llm_strategy},
+            }
+        )
     rule["parsing_steps"] = steps
     rule["confidence"] = confidence
     return steps, confidence
@@ -299,61 +288,131 @@ def parse_problem(
     solution_language: str = "",
     save_dir: str = "rules",
 ) -> Dict[str, Any]:
-    """解析题目文本，生成规则字典（jieba → HanLP → 正则 → 合并 → M3E）。"""
-    NLP_CONFIG, HYBRID_NLP_CONFIG = load_nlp_settings()
+    """解析题目文本：jieba 元数据 → 并行（启发式正则槽位 ∥ 句法/依存+正则增强）→ 合并 → 约束/M3E → 置信度与 LLM。"""
+    t_parse0 = time.perf_counter()
+    timings: Dict[str, float] = {}
 
-    engine = RegexRuleEngine(save_dir=save_dir)
-    rule = create_rule_shell(title, text, solution_language, engine)
+    NLP_CONFIG, HYBRID_NLP_CONFIG = load_nlp_settings() # 加载 NLP 配置
+
+    engine = SlotFillingEngine(save_dir=save_dir) # 创建槽位填充引擎
+    rule = create_rule_shell(title, text, solution_language, engine) # 创建基础规则框架
 
     hybrid_meta: Dict[str, Any] = {
         "jieba": {},
-        "hanlp": {"triplets": [], "note": ""},
         "m3e": {},
+        "parsing_channels": {
+            "heuristic": "regex_slot_filling_and_clauses",
+            "syntax_parallel": "spacy_dep_simple_scalar_plus_regex_array_string",
+        },
     }
 
-    hybrid_meta["jieba"] = stage_jieba_meta(
+    t0 = time.perf_counter()
+    hybrid_meta["jieba"] = stage_jieba_meta( # 执行 jieba 预处理
         text, NLP_CONFIG.get("use_jieba", True)
     )
+    timings["jieba_meta_ms"] = (time.perf_counter() - t0) * 1000
 
-    triplets: List[Dict[str, Any]]
-    triplets, han_note = stage_hanlp_triplets(
-        text, HYBRID_NLP_CONFIG.get("enable_hanlp", True)
-    )
-    hybrid_meta["hanlp"]["note"] = han_note
-    hybrid_meta["hanlp"]["triplets"] = triplets
+    use_hybrid = bool(HYBRID_NLP_CONFIG.get("enable_hybrid_parallel_input_spec", True))
+    heuristic_spec: List[Dict[str, Any]] = []
+    syntax_spec: List[Dict[str, Any]] = []
 
+    t0 = time.perf_counter()
     try:
-        rule["input_spec"] = engine.scan_input_spec(text)
+        heuristic_spec = engine.scan_input_spec(text)
     except Exception as e:
-        rule["input_spec"] = []
+        heuristic_spec = []
         hybrid_meta["error"] = str(e)
+    timings["heuristic_spec_ms"] = (time.perf_counter() - t0) * 1000
 
-    rule["constraints"] = engine.extract_constraints(text)
-    expression_constraints = engine.extract_expression_constraints(text)
-    if expression_constraints:
-        rule["expressionConstraints"] = expression_constraints
-        engine.apply_expression_range_inference(rule)
+    if use_hybrid:
+        t0 = time.perf_counter()
+        try:
+            syntax_spec = engine.scan_input_spec_syntax_branch(text)
+        except Exception as e:
+            syntax_spec = []
+            hybrid_meta["syntax_branch_error"] = str(e)
+        timings["syntax_branch_ms"] = (time.perf_counter() - t0) * 1000
+        t0 = time.perf_counter()
+        try:
+            rule["input_spec"], merge_info = merge_input_spec_branches(heuristic_spec, syntax_spec)
+            hybrid_meta["input_spec_merge"] = {
+                **merge_info,
+                "heuristic_line_count": len(heuristic_spec),
+                "syntax_line_count": len(syntax_spec),
+            }
+        except Exception as e:
+            rule["input_spec"] = heuristic_spec
+            hybrid_meta["input_spec_merge"] = {"mode": "merge_failed", "error": str(e)}
+        timings["merge_input_spec_ms"] = (time.perf_counter() - t0) * 1000
+    else:
+        rule["input_spec"] = heuristic_spec
+        hybrid_meta["input_spec_merge"] = {"mode": "disabled", "heuristic_line_count": len(heuristic_spec)}
 
-    try:
-        merge_hanlp_triplets_into_input_spec(rule, triplets)
-    except Exception as e:
-        hybrid_meta.setdefault("merge_error", str(e))
+    t0 = time.perf_counter()
+    rule["constraints"] = engine.extract_constraints(text) # 执行约束提取
+    expression_constraints = engine.extract_expression_constraints(text) # 执行表达式约束提取
+    if expression_constraints: # 如果表达式约束不为空
+        rule["expressionConstraints"] = expression_constraints # 记录表达式约束
+        engine.apply_expression_range_inference(rule) # 执行表达式范围推理
+    timings["constraints_ms"] = (time.perf_counter() - t0) * 1000
 
-    hybrid_meta["m3e"] = stage_m3e_result(
-        text,
-        HYBRID_NLP_CONFIG.get("enable_m3e", True),
-        HYBRID_NLP_CONFIG.get("m3e_templates"),
-        float(HYBRID_NLP_CONFIG.get("m3e_similarity_threshold", 0.82)),
+    m3e_in = _cap_m3e_chars(_m3e_text_scope(text, HYBRID_NLP_CONFIG))
+    hybrid_meta["m3e_scope"] = {
+        "chars": len(m3e_in),
+        "input_section_only": bool(HYBRID_NLP_CONFIG.get("m3e_use_input_section_only", True)),
+    }
+    t0 = time.perf_counter()
+    hybrid_meta["m3e"] = stage_m3e_result( # 执行 M3E 匹配（短文本）
+        m3e_in,
+        HYBRID_NLP_CONFIG.get("enable_m3e", True), # 是否启用 M3E
+        HYBRID_NLP_CONFIG.get("m3e_templates"), # M3E 模板
+        float(HYBRID_NLP_CONFIG.get("m3e_similarity_threshold", 0.82)), # M3E 相似度阈值
     )
+    timings["m3e_ms"] = (time.perf_counter() - t0) * 1000
 
     try:
-        append_m3e_constraint_lines(rule, hybrid_meta["m3e"])
+        append_m3e_constraint_lines(rule, hybrid_meta["m3e"]) # 将 M3E 命中追加到约束列表
     except Exception as e:
-        hybrid_meta.setdefault("m3e_append_error", str(e))
+        hybrid_meta.setdefault("m3e_append_error", str(e)) # 记录 M3E 追加错误信息
 
-    rule["hybrid_meta"] = hybrid_meta
+    t0 = time.perf_counter()
+    cleaned_text, tokens = preprocess_text_for_steps(
+        text,
+        (hybrid_meta.get("jieba") or {}).get("tokens"),
+    ) # 执行文本预处理（优先复用 jieba tokens，避免重复 cut）
+    timings["preprocess_steps_ms"] = (time.perf_counter() - t0) * 1000
 
-    cleaned_text, tokens = engine.preprocess_text(text)
-    build_parsing_steps(rule, engine, expression_constraints, cleaned_text, tokens)
+    # 构建解析步骤 并更新 rule['parsing_steps'] 与 rule['confidence']
+    confidence = calculate_slot_confidence(rule, text)
+    rule["confidence"] = confidence
 
-    return rule
+    t0 = time.perf_counter()
+    try:
+        routed_rule, llm_strategy = execute_llm_strategy(text, rule, confidence)
+    except Exception as e:
+        routed_rule, llm_strategy = rule, "llm_error"
+        hybrid_meta["llm_router_error"] = str(e)
+    timings["llm_strategy_ms"] = (time.perf_counter() - t0) * 1000
+    if routed_rule is not rule:
+        # 仅在重算置信度不会异常时采纳 LLM 结果，避免形状错误冲掉原本可用的草稿。
+        try:
+            new_conf = calculate_slot_confidence(routed_rule, text)
+        except Exception as e:
+            hybrid_meta.setdefault("llm_router_error", str(e))
+            llm_strategy = f"{llm_strategy}_rejected_invalid_shape"
+        else:
+            # LLM 置信度显著低于原草稿时保留原草稿，避免被弱模型带偏。
+            if new_conf + 0.1 < confidence:
+                llm_strategy = f"{llm_strategy}_rejected_low_conf"
+            else:
+                rule = routed_rule
+                confidence = new_conf
+                rule["confidence"] = confidence
+
+    timings["total_ms"] = (time.perf_counter() - t_parse0) * 1000
+    hybrid_meta["stage_timings_ms"] = {k: round(v, 2) for k, v in timings.items()}
+    rule["hybrid_meta"] = hybrid_meta # build_parsing_steps 需读取 hybrid_meta
+
+    build_parsing_steps(rule, expression_constraints, cleaned_text, tokens, confidence, llm_strategy) # 构建解析步骤
+
+    return rule # 返回解析结果  

@@ -1,8 +1,3 @@
-"""
-测试用例生成系统主应用
-基于输入格式规则结构，支持多行输入、复杂约束条件和数据依赖关系。
-"""
-
 from flask import Flask, request, jsonify, redirect, send_file, send_from_directory, g
 from flask_login import LoginManager, UserMixin
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -20,18 +15,19 @@ from functools import wraps
 import jwt
 import re
 
-from sqlalchemy import select, delete, func
+from sqlalchemy import select, delete, func, update
 
 # 导入核心模块
 from core.captcha import create_captcha
-from core.parsing import parse_problem
+from core.parsing.pipeline import parse_problem
 from core.rule_generator import RuleGenerator
 from core.rule_schema import get_canonical_template, validate_rule_against_schema
 from core.llm_validator import validate_with_llm
+from core.parsing.llm_router import maybe_enrich_rule_with_llm
 
 # 导入数据库模块
 from db.user_db import user_db
-from db.rule_db import rule_db
+from db.rule_db import rule_db, _as_dict, normalize_problem_id
 from db import operation_log_db
 from db import query_helpers
 from db.models import User as DBUser, Role as DBRole, UserRole as DBUserRole, Problem
@@ -52,12 +48,12 @@ login_manager.init_app(app)
 login_manager.login_view = None  
 
 
-# 用户模型
+# 用户模型（仅给 Flask-Login user_loader 用，密码校验走 db.user_db.verify_password + JWT，
+# 因此这里不持有 password_hash，避免敏感字段在内存里多绕一圈）
 class User(UserMixin):
-    def __init__(self, id, username, password_hash, role='teacher'):
+    def __init__(self, id, username, role='teacher'):
         self.id = id
         self.username = username
-        self.password_hash = password_hash
         self.role = role
 
 
@@ -74,8 +70,7 @@ def load_user(user_id):
             return User(
                 id=str(user_data['id']),
                 username=user_data['username'],
-                password_hash=user_data['password_hash'],
-                role=user_data.get('role', 'teacher')
+                role=user_data.get('role', 'teacher'),
             )
     except Exception as e:
         print(f"加载用户失败: {e}")
@@ -87,12 +82,11 @@ rule_generator = RuleGenerator(save_dir=str(PATHS['rules_dir']))
 
 
 def warmup_nlp_models_background():
-    """后台预加载 HanLP/M3E，减轻首次完整解析的冷启动耗时。"""
+    """后台预加载 M3E，减轻首次完整解析的冷启动耗时。"""
     try:
-        from core.parsing.nlp_backend import get_hanlp_nlp, get_m3e_model
+        from core.parsing.constraint_extractor import get_m3e_model
 
         t0 = time.time()
-        get_hanlp_nlp()
         get_m3e_model()
         print(f"[nlp] 模型预热完成，耗时 {time.time() - t0:.1f}s")
     except Exception as e:
@@ -140,10 +134,12 @@ def log_operation(action: str, target_type: str = 'system', target_id: Optional[
     """写入操作日志（表不存在或失败时静默忽略）"""
     user_id = user_id_override
     if user_id is None and hasattr(g, 'current_user') and g.current_user:
-        try:
-            user_id = int(g.current_user.get('id', 0))
-        except (TypeError, ValueError):
-            pass
+        cu = g.current_user
+        if isinstance(cu, dict):
+            try:
+                user_id = int(cu.get('id', 0))
+            except (TypeError, ValueError):
+                pass
     operation_log_db.add_log(
         action=action,
         target_type=target_type,
@@ -164,6 +160,43 @@ def require_admin():
     if not user or user.get('role') != 'admin':
         return False
     return True
+
+
+def require_course_lead_or_admin():
+    """admin 或 course_lead 角色可访问。"""
+    user = getattr(g, 'current_user', None)
+    if not user:
+        return False
+    return user.get('role') in ('admin', 'course_lead')
+
+
+def can_manage_subject(subject_id: Optional[int]) -> bool:
+    """
+    判断当前登录用户是否可管理某学科：
+    - admin 全局可管理
+    - course_lead 仅可管理自己被授权的学科（subject_leads）
+    - subject_id 为 None 时，仅 admin 可管理（视作创建新学科或全局操作）
+    """
+    raw_user = getattr(g, 'current_user', None)
+    user = raw_user if isinstance(raw_user, dict) else None
+    if not user:
+        return False
+    role = user.get('role')
+    if role == 'admin':
+        return True
+    if role != 'course_lead':
+        return False
+    if subject_id is None:
+        return False
+    try:
+        uid = int(user.get('id', 0))
+    except (TypeError, ValueError):
+        return False
+    try:
+        from db import query_helpers as _qh
+        return int(subject_id) in (_qh.get_user_lead_subject_ids(uid) or [])
+    except Exception:
+        return False
 
 
 # 系统配置默认值（只挑选本系统实际需要的一小部分）
@@ -230,7 +263,7 @@ def log_parsing(
     problem_id: Optional[int],
     user_info: Dict[str, Any],
     input_text: str,
-    final_rule: Dict[str, Any],
+    final_rule: Optional[Dict[str, Any]],
     status: str = 'success',
     error_message: Optional[str] = None,
     started_at: Optional[float] = None,
@@ -260,6 +293,16 @@ def log_parsing(
         )
     except Exception as e:
         print(f"写入解析日志失败（可忽略）: {e}")
+
+
+def _llm_calls_from_parse_meta(meta: Any) -> int:
+    """maybe_enrich_rule_with_llm 等返回的 meta dict 中取 llm_calls。"""
+    if isinstance(meta, dict):
+        try:
+            return int(meta.get("llm_calls") or 0)
+        except (TypeError, ValueError):
+            return 0
+    return 0
 
 
 def get_config_effective(key: str) -> Any:
@@ -316,7 +359,8 @@ def evaluate_rule_completeness(rule: Dict[str, Any]) -> Dict[str, Any]:
     add_check('problemId' in rule, 'problemId', '缺少 problemId（题目ID）')
     add_check('solutionLanguage' in rule, 'solutionLanguage', '缺少 solutionLanguage（标准答案语言）')
 
-    input_fmt = rule.get('inputFormat') or {}
+    # 嵌套 JSON 若曾被存成 tuple/list，避免 rule.get("inputFormat", {}).get 在 tuple 上报错
+    input_fmt = _as_dict(rule.get('inputFormat'))
     add_check(bool(input_fmt), 'inputFormat', '缺少 inputFormat（输入格式定义）')
     if input_fmt:
         add_check(input_fmt.get('type') == 'structured', 'inputFormat.type', "inputFormat.type 应为 'structured'")
@@ -344,9 +388,24 @@ def evaluate_rule_completeness(rule: Dict[str, Any]) -> Dict[str, Any]:
                 cols = var.get('cols')
                 add_check(bool(rows), base_path + '.rows', '二维数组应指定 rows')
                 add_check(bool(cols), base_path + '.cols', '二维数组应指定 cols')
+                # rows/cols 为变量名时，必须在 variables 中有同名定义，否则下游生成器无法解析依赖
+                name_set = {str(v.get('name')) for v in vars_list if v.get('name')}
+                for dim_key, dim_val in (('rows', rows), ('cols', cols)):
+                    if dim_val is None:
+                        continue
+                    ds = str(dim_val).strip()
+                    if ds.isdigit():
+                        continue
+                    if re.match(r'^[a-zA-Z_]\w*$', ds) and ds not in name_set:
+                        issues.append({
+                            'type': 'missing_dependency',
+                            'path': f'{base_path}.{dim_key}',
+                            'message': f'二维数组 {dim_key}={ds} 在 variables 中缺少同名变量定义',
+                        })
+                        missing_count += 1
 
     # 测试用例规则
-    tcr = rule.get('testCaseRules') or {}
+    tcr = _as_dict(rule.get('testCaseRules'))
     add_check(bool(tcr), 'testCaseRules', '缺少 testCaseRules（测试用例生成规则）')
     if tcr:
         add_check('totalCount' in tcr, 'testCaseRules.totalCount', '建议显式指定 totalCount')
@@ -355,7 +414,7 @@ def evaluate_rule_completeness(rule: Dict[str, Any]) -> Dict[str, Any]:
             add_check(isinstance(strategies, list) and len(strategies) > 0, 'testCaseRules.strategies', '建议配置至少一个生成策略')
 
     # 表达式约束语法粗检查
-    expr_constraints = (input_fmt or {}).get('expressionConstraints') or []
+    expr_constraints = input_fmt.get('expressionConstraints') or []
     if expr_constraints:
         # 收集变量名
         var_names = set()
@@ -444,7 +503,7 @@ def detect_rule_conflicts(rule: Dict[str, Any]) -> Dict[str, Any]:
     suggestions: List[str] = []
 
     # 1) 变量范围冲突
-    input_fmt = rule.get('inputFormat') or {}
+    input_fmt = _as_dict(rule.get('inputFormat'))
     vars_list = input_fmt.get('variables') or []
     for idx, var in enumerate(vars_list):
         base_path = f'inputFormat.variables[{idx}]'
@@ -559,7 +618,7 @@ def detect_rule_conflicts(rule: Dict[str, Any]) -> Dict[str, Any]:
             })
 
     # 3) 测试用例规则内的简单冲突
-    tcr = rule.get('testCaseRules') or {}
+    tcr = _as_dict(rule.get('testCaseRules'))
     total = tcr.get('totalCount')
     if isinstance(total, (int, float)) and total <= 0:
         issues.append({
@@ -603,157 +662,6 @@ def detect_rule_conflicts(rule: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def evaluate_rule_logic(rule: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    对规则进行简单“可执行性/逻辑合理性”评估：
-    - 粗略估计理论上可生成的输入组合规模（基于整数/浮点/字符串长度/数组长度范围）
-    - 若组合空间极小或为 0，认为逻辑上难以生成足够测试数据
-    返回结构：
-    {
-      'validation_type': 'logic',
-      'status': 'passed' | 'warning' | 'failed',
-      'score': float,
-      'issues': [...],
-      'summary': str,
-      'suggestions': [...],
-    }
-    """
-    issues: List[Dict[str, Any]] = []
-    suggestions: List[str] = []
-
-    input_fmt = rule.get('inputFormat') or {}
-    vars_list = input_fmt.get('variables') or []
-
-    # 估算理论组合空间：为避免溢出，用对数累加
-    import math
-
-    log_space = 0.0  # ln(组合数)
-    counted_any = False
-
-    for idx, v in enumerate(vars_list):
-        vtype = v.get('type')
-        base_path = f'inputFormat.variables[{idx}]'
-        if vtype in ('integer', 'float'):
-            rng = v.get('range') or {}
-            try:
-                mn = float(rng.get('min'))
-                mx = float(rng.get('max'))
-                if mx < mn:
-                    issues.append({
-                        'type': 'logic_issue',
-                        'path': base_path + '.range',
-                        'message': f'逻辑上不可行：min({mn}) > max({mx})',
-                    })
-                    continue
-                # 简单估计离散步长
-                approx_count = max(0.0, mx - mn + 1)
-                if approx_count <= 0:
-                    issues.append({
-                        'type': 'logic_issue',
-                        'path': base_path + '.range',
-                        'message': '变量取值空间为 0，无法生成数据',
-                    })
-                    continue
-                log_space += math.log(approx_count)
-                counted_any = True
-            except Exception:
-                continue
-        elif vtype == 'string':
-            rng = v.get('range') or {}
-            try:
-                mn = int(rng.get('min', 0))
-                mx = int(rng.get('max', 0))
-                if mx < mn or mx <= 0:
-                    issues.append({
-                        'type': 'logic_issue',
-                        'path': base_path + '.range',
-                        'message': '字符串长度范围不合理，无法生成数据',
-                    })
-                    continue
-                # 估计字符集大小，取一个较小的基数
-                charset_size = 26
-                length = min(mx, 5)  # 避免爆炸，取前 5 位估算
-                approx_count = charset_size ** length
-                log_space += math.log(approx_count)
-                counted_any = True
-            except Exception:
-                continue
-        elif vtype == 'array':
-            length = v.get('length')
-            try:
-                if isinstance(length, (int, float)):
-                    if length <= 0:
-                        issues.append({
-                            'type': 'logic_issue',
-                            'path': base_path + '.length',
-                            'message': '数组长度为非正数，无法生成数据',
-                        })
-                        continue
-                    length_est = int(length)
-                else:
-                    # 对依赖变量长度取一个保守估计
-                    length_est = 5
-                er = v.get('elementRange') or {}
-                mn = float(er.get('min', 0))
-                mx = float(er.get('max', 0))
-                if mx < mn:
-                    issues.append({
-                        'type': 'logic_issue',
-                        'path': base_path + '.elementRange',
-                        'message': '数组元素取值范围不合理',
-                    })
-                    continue
-                approx_elem = max(0.0, mx - mn + 1)
-                if approx_elem <= 0:
-                    issues.append({
-                        'type': 'logic_issue',
-                        'path': base_path + '.elementRange',
-                        'message': '数组元素取值空间为 0',
-                    })
-                    continue
-                # 仅估计前 5 个元素的组合
-                length_used = min(length_est, 5)
-                approx_count = approx_elem ** length_used
-                log_space += math.log(approx_count)
-                counted_any = True
-            except Exception:
-                continue
-
-    # 基于 log_space 粗略打分
-    if not counted_any:
-        # 没法估算，给一个中性评分
-        score = 0.6
-        status = 'warning'
-        summary = '无法根据规则估算可生成的数据规模，建议检查变量范围配置是否完整。'
-        suggestions.append('为整数/数组/字符串变量补充明确的范围定义，以便评估可执行性。')
-    else:
-        # ln(组合数) < ~2.3 → 组合数 < 10
-        if log_space < 2.3:
-            score = 0.3
-            status = 'failed'
-            summary = f'估算可生成的数据组合数过少（ln≈{log_space:.2f}），可能无法覆盖足够多测试场景。'
-            suggestions.append('适当放宽变量或数组元素的取值范围，或增加数组长度上限。')
-        elif log_space < 4.0:
-            score = 0.6
-            status = 'warning'
-            summary = f'估算可生成的数据组合数有限（ln≈{log_space:.2f}），建议结合表达式约束进一步确认。'
-            suggestions.append('根据题目复杂度考虑放宽范围或提高用例数量，以提升覆盖率。')
-        else:
-            score = 0.9
-            status = 'passed'
-            summary = f'估算可生成的数据组合空间较大（ln≈{log_space:.2f}），规则具备较好的可执行性。'
-            suggestions.append('当前规则在可执行性方面较好，可结合实际生成模块进一步验证边界覆盖。')
-
-    return {
-        'validation_type': 'logic',
-        'status': status,
-        'score': round(score, 4),
-        'issues': issues,
-        'summary': summary,
-        'suggestions': suggestions,
-    }
-
-
 def rule_structure_features(rule: Dict[str, Any]) -> set:
     """提取规则的结构特征集合（顶层 key、变量名、类型等），用于简单相似度计算。"""
     features = set()
@@ -761,7 +669,7 @@ def rule_structure_features(rule: Dict[str, Any]) -> set:
         return features
     for k in (rule or {}).keys():
         features.add(f"key:{k}")
-    inp = rule.get('inputFormat') or {}
+    inp = _as_dict(rule.get('inputFormat'))
     for v in inp.get('variables') or []:
         name = v.get('name') or v.get('id')
         if name:
@@ -769,8 +677,8 @@ def rule_structure_features(rule: Dict[str, Any]) -> set:
         t = v.get('type')
         if t:
             features.add(f"type:{t}")
-    tr = rule.get('testCaseRules') or {}
-    for k in (tr.keys() if isinstance(tr, dict) else []):
+    tr = _as_dict(rule.get('testCaseRules'))
+    for k in tr.keys():
         features.add(f"rule:{k}")
     return features
 
@@ -790,21 +698,17 @@ def compute_rule_structure_similarity(rule_a: Dict[str, Any], rule_b: Dict[str, 
     return round(inter / union, 4) if union else 0.0
 
 
-def auto_categorize_and_tag(problem_id: int, rule: Dict[str, Any], problem_text: str):
+def auto_tag_problem(problem_id: int, rule: Dict[str, Any], problem_text: str):
     """
-    根据规则结构和题目文本，自动为 problems 记录补充分类与标签（categories / tags / problem_tags）。
-    - 分类示例策略：
-      - 含 array/array2d 变量 → '数组题'
-      - 含 string 变量 → '字符串题'
-      - 其它 → '数值题'
+    根据规则结构和题目文本，自动为 problems 记录补充标签（tags / problem_tags）。
+    学科与章节由用户在创建/编辑题目时显式选择，本函数不再做自动分类。
     - 标签示例策略：
       - 含数组/矩阵变量：'数组', '矩阵'
       - 含表达式约束：'表达式约束'
       - 多行输入（format 中含 \\n）：'多行输入'
     """
     try:
-        from math import inf  # noqa: F401  # 仅防止被优化掉的导入告警
-        input_fmt = (rule.get('inputFormat') or {}) if isinstance(rule, dict) else {}
+        input_fmt = _as_dict(rule.get('inputFormat')) if isinstance(rule, dict) else {}
         variables = input_fmt.get('variables') or []
         fmt_str = input_fmt.get('format') or ''
 
@@ -814,15 +718,6 @@ def auto_categorize_and_tag(problem_id: int, rule: Dict[str, Any], problem_text:
         has_expr = bool(input_fmt.get('expressionConstraints'))
         is_multiline = '\\n' in fmt_str or '\n' in fmt_str
 
-        # 分类名称
-        if has_array or has_matrix:
-            category_name = '数组题'
-        elif has_string:
-            category_name = '字符串题'
-        else:
-            category_name = '数值题'
-
-        # 标签名称集合
         tag_names = set()
         if has_array:
             tag_names.add('数组')
@@ -842,15 +737,25 @@ def auto_categorize_and_tag(problem_id: int, rule: Dict[str, Any], problem_text:
             if '图' in text or '树' in text:
                 tag_names.add('图论/树')
 
-        query_helpers.auto_categorize_and_tag(problem_id, category_name, tag_names)
+        query_helpers.auto_tag_problem(problem_id, tag_names)
     except Exception as e:
-        print(f'auto_categorize_and_tag 总体失败（可忽略）: {e}')
+        print(f'auto_tag_problem 总体失败（可忽略）: {e}')
+
+
+# 兼容旧调用名
+auto_categorize_and_tag = auto_tag_problem
 
 
 @app.route('/')
 def index():
     """后端根路径：前后端分离，请使用前端地址"""
     return jsonify({'message': '测试用例生成系统 API，请访问前端 http://localhost:5173'}), 200
+
+
+@app.route('/api/health', methods=['GET'])
+def api_health():
+    """探活与编排健康检查，无需鉴权。"""
+    return jsonify({'success': True, 'status': 'ok', 'service': 'test_case_rules_api'}), 200
 
 
 @app.route('/api/docs/<path:filename>')
@@ -919,10 +824,12 @@ def auth_options():
     无需登录。
     """
     allow_register = bool(get_config_effective('allow_self_registration'))
+    site_name = get_config_effective('site_name') or '测试用例规则生成系统'
     return jsonify({
         'success': True,
         'data': {
-            'allow_self_registration': allow_register
+            'allow_self_registration': allow_register,
+            'site_name': site_name,
         }
     })
 
@@ -930,7 +837,7 @@ def auth_options():
 @app.route('/api/login', methods=['POST'])
 def api_login():
     """
-    前后端分离登录接口（毕设标准：验证码 + JWT）。
+    前后端分离登录接口（验证码 + JWT）。
     接收 JSON { username, password, code, uuid }，先校验验证码再校验用户，返回 JWT。
     """
     try:
@@ -1038,7 +945,7 @@ def api_register():
             finally:
                 SessionLocal.remove()
         password_hash = generate_password_hash(password)
-        user_id = user_db.register_user(username, email, password_hash, default_role='student')
+        user_id = user_db.register_user(username, email, password_hash, default_role='teacher')
         if user_id is None:
             return jsonify({'success': False, 'message': '注册失败，请稍后重试'}), 500
     except Exception as e:
@@ -1207,7 +1114,7 @@ def admin_create_user():
       "password": "123456",
       "email": "t1@example.com",
       "real_name": "张三",
-      "role": "teacher" | "student" | "admin"
+      "role": "teacher" | "course_lead" | "admin"
     }
     """
     if not require_admin():
@@ -1315,7 +1222,7 @@ def admin_update_user(user_id: int):
 def admin_update_user_roles(user_id: int):
     """
     管理员：修改用户主角色。
-    请求体示例：{ "role": "admin" | "teacher" | "student" }
+    请求体示例：{ "role": "admin" | "course_lead" | "teacher" }
     """
     if not require_admin():
         return jsonify({'success': False, 'message': '仅管理员可以修改用户角色'}), 403
@@ -1323,6 +1230,9 @@ def admin_update_user_roles(user_id: int):
     role_name = (data.get('role') or '').strip()
     if not role_name:
         return jsonify({'success': False, 'message': '角色不能为空'}), 400
+    allowed_roles = {'admin', 'course_lead', 'teacher'}
+    if role_name not in allowed_roles:
+        return jsonify({'success': False, 'message': f'非法角色：{role_name}，可选 admin/course_lead/teacher'}), 400
 
     # 防止管理员将自己改成非 admin 导致无法管理
     current_user_info = g.current_user if hasattr(g, 'current_user') else None
@@ -1449,16 +1359,58 @@ def serve_avatar(filename):
 def analyze_problem():
     """分析问题，生成标准格式的规则。
 
-    学生角色只做预览（不入库），老师/助教/admin 保存到题库。
+    所有已登录用户（admin / course_lead / teacher）均可调用。
     """
     try:
         started_at = time.time()
         data = request.get_json() or {}
         problem_text = (data.get('problem_text') or '').strip()
         solution_language = data.get('solution_language') or ""  # 解析时不假定语言，留空由后续环节填写
-        
+
         if not problem_text:
             return jsonify({'success': False, 'message': '请输入问题描述'})
+
+        # 可选的学科 / 章节归属（方案 C：解析时建议归类、发布前强制归类）
+        raw_subject_id = data.get('subject_id')
+        raw_chapter_id = data.get('chapter_id')
+        try:
+            subject_id_in = int(raw_subject_id) if raw_subject_id not in (None, '') else None
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'message': 'subject_id 不合法'}), 400
+        try:
+            chapter_id_in = int(raw_chapter_id) if raw_chapter_id not in (None, '') else None
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'message': 'chapter_id 不合法'}), 400
+
+        # 校验学科/章节的合法性（存在、启用、章节属于该学科）
+        if subject_id_in is not None:
+            try:
+                subjects_list = query_helpers.list_subjects(active_only=True) or []
+                valid_ids = {int(s.get('id')) for s in subjects_list if s.get('id') is not None}
+            except Exception:
+                valid_ids = set()
+            if subject_id_in not in valid_ids:
+                return jsonify({'success': False, 'message': '所选学科不存在或已停用'}), 400
+        if chapter_id_in is not None:
+            try:
+                chapters_list = query_helpers.list_chapters(
+                    subject_id=subject_id_in, active_only=True
+                ) or []
+                valid_chapter_ids = {int(c.get('id')) for c in chapters_list if c.get('id') is not None}
+            except Exception:
+                valid_chapter_ids = set()
+            if chapter_id_in not in valid_chapter_ids:
+                return jsonify({'success': False, 'message': '所选章节不存在，或不属于该学科'}), 400
+
+        # 权限：course_lead 只能把题目归到自己授权的学科；teacher / admin 不做额外限制
+        if subject_id_in is not None:
+            user_info_preview = g.current_user if hasattr(g, 'current_user') else {}
+            role_preview = user_info_preview.get('role', 'teacher')
+            if role_preview == 'course_lead' and not can_manage_subject(subject_id_in):
+                return jsonify({
+                    'success': False,
+                    'message': '当前账号非该学科的课程负责人，无法归入此学科',
+                }), 403
         
         # 使用 NLP 解析器分析问题（规则主解析通道）
         nlp_result = parse_problem(
@@ -1474,6 +1426,10 @@ def analyze_problem():
 
         # 统一转换为标准规则格式（下游格式无顶层 description；inputFormat.description 已在 RuleGenerator 中设为「输入格式」段落）
         standard_rule = rule_generator.convert_to_standard_format(nlp_result)
+        # variables 为空或 NLP 置信度低时，调用本地 LLM 补全 inputFormat（见 config LLM_CONFIG parse_*）
+        standard_rule, llm_parse_info = maybe_enrich_rule_with_llm(
+            problem_text, standard_rule, nlp_result
+        )
         title = nlp_result.get('title') or ''
         full_desc = nlp_result.get('description') or problem_text
         # 下游格式无 title 字段，不写入 rule_json，仅用于 problems 表与接口返回
@@ -1482,7 +1438,7 @@ def analyze_problem():
         variables = input_format.get('variables', []) or []
 
         # 可选：大模型 / 外部解析服务辅助通道
-        llm_calls = 0
+        llm_calls = 1 if llm_parse_info.get("called") else 0
         try:
             parser_service_url = get_config_effective('parser_service_url') or ''
             if parser_service_url:
@@ -1507,7 +1463,7 @@ def analyze_problem():
                     with urllib.request.urlopen(req, timeout=timeout) as resp:
                         body = resp.read().decode('utf-8')
                         if body:
-                            llm_calls = 1
+                            llm_calls += 1
                             try:
                                 ext = _json.loads(body)
                             except Exception:
@@ -1521,50 +1477,7 @@ def analyze_problem():
         except Exception as e:
             print(f'调用大模型辅助解析时出现异常（可忽略）: {e}')
 
-        # 学生：仅预览，不保存到题库
-        if role == 'student':
-            if standard_rule.get('solutionLanguage') is None or standard_rule.get('solutionLanguage') == '':
-                standard_rule['solutionLanguage'] = ''
-            log_parsing(
-                problem_id=None,
-                user_info=user_info,
-                input_text=problem_text,
-                final_rule=standard_rule,
-                status='success',
-                error_message=None,
-                started_at=started_at,
-                llm_calls=llm_calls,
-            )
-            return jsonify({
-                'success': True,
-                'data': {
-                    'problemId': None,
-                    'problem_id': None,
-                    'solutionLanguage': standard_rule.get('solutionLanguage') or '',
-                    'title': nlp_result.get('title', ''),
-                    'description': full_desc,
-                    'inputFormat': input_format,
-                    'variables': variables,
-                    'format': input_format.get('format', ''),
-                    'expressionConstraints': input_format.get('expressionConstraints', []),
-                    'testCaseRules': standard_rule.get('testCaseRules', {}),
-                    'rule': standard_rule,
-                    'input_lines': [
-                        {
-                            'line_number': idx + 1,
-                            'variables': [v for v in variables if v.get('name')],
-                            'description': "变量定义"
-                        }
-                        for idx in range(len(variables)) if variables
-                    ] if variables else [],
-                    'constraints': nlp_result.get('constraints', []),
-                    'confidence': nlp_result.get('confidence', 0.8),
-                    'parsing_steps': nlp_result.get('parsing_steps', []),
-                    'preview': True,
-                }
-            })
-
-        # 老师/助教/admin：保存到数据库，获取数字ID
+        # 所有登录用户（teacher/course_lead/admin）：保存到数据库，获取数字ID
         created_by = user_info.get('username', 'teacher')
         try:
             created_by_user_id = int(user_info.get('id', 1))
@@ -1597,8 +1510,10 @@ def analyze_problem():
             created_by_user_id=created_by_user_id,
             problem_full_description=full_desc,
             problem_title=title,
+            subject_id=subject_id_in,
+            chapter_id=chapter_id_in,
         )
-        
+
         if not db_id:
             return jsonify({'success': False, 'message': '保存规则到数据库失败'})
         
@@ -1608,7 +1523,11 @@ def analyze_problem():
         # 保存到文件（使用数字ID作为文件名）
         rule_path = rule_generator.save_rule(standard_rule)
 
-        log_operation('analyze', 'problem', db_id, 200, {'problem_id': str(db_id)})
+        log_operation('analyze', 'problem', db_id, 200, {
+            'problem_id': str(db_id),
+            'subject_id': subject_id_in,
+            'chapter_id': chapter_id_in,
+        })
         log_parsing(
             problem_id=db_id,
             user_info=user_info,
@@ -1620,11 +1539,11 @@ def analyze_problem():
             llm_calls=llm_calls,
         )
 
-        # 自动为题目补充分类与标签（失败时不影响主流程）
+        # 自动为题目补充标签（失败时不影响主流程；学科/章节由用户后续显式选择）
         try:
-            auto_categorize_and_tag(int(db_id), standard_rule, problem_text)
+            auto_tag_problem(int(db_id), standard_rule, problem_text)
         except Exception as e:
-            print(f'auto_categorize_and_tag 调用失败（可忽略）: {e}')
+            print(f'auto_tag_problem 调用失败（可忽略）: {e}')
 
         # 写入规则版本快照：
         # - 如果是首次创建该题目：标记为主版本（major）
@@ -1679,6 +1598,13 @@ def analyze_problem():
                 'constraints': nlp_result.get('constraints', []),
                 'confidence': nlp_result.get('confidence', 0.8),
                 'parsing_steps': nlp_result.get('parsing_steps', []),
+                'parse_timings_ms': (nlp_result.get('hybrid_meta') or {}).get('stage_timings_ms'),
+                'llm_parse': {
+                    'called': llm_parse_info.get('called'),
+                    'reason': llm_parse_info.get('reason'),
+                    'error': llm_parse_info.get('error'),
+                    'used_path': llm_parse_info.get('used_path'),
+                },
             }
         })
         
@@ -1688,23 +1614,9 @@ def analyze_problem():
         return jsonify({'success': False, 'message': f'分析失败: {str(e)}'})
 
 
-@app.route('/api/generate', methods=['POST'])
-@require_token
-def generate_cases():
-    return jsonify({
-        'success': False,
-        'message': '禁用：本项目不生成测试用例/测试数据，只负责生成“测试用例规则”JSON。请对接下游侧测试数据生成模块。',
-    }), 501
-
-
-@app.route('/api/execute', methods=['POST'])
-@require_token
-def execute_cases():
-    """执行测试用例"""
-    return jsonify({
-        'success': False,
-        'message': '禁用：本项目不执行测试用例/生成输入输出数据，只生成“测试用例规则”。若需要执行/生成，请对接下游侧模块。',
-    }), 501
+# 注：本系统只生成「测试用例规则」JSON，不生成具体测试用例数据，
+# 也不执行测试。原 /api/generate、/api/execute 等接口已彻底删除，
+# 下游测试数据生成模块请通过 /api/rules/<problemId> 拉取规则后自行处理。
 
 
 @app.route('/api/rule-template', methods=['GET'])
@@ -1751,11 +1663,26 @@ def save_rule():
         
         # 保存到数据库（会返回数字ID）
         user_info = g.current_user if hasattr(g, 'current_user') else {}
+        if not isinstance(user_info, dict):
+            user_info = {}
         created_by = user_info.get('username', 'teacher')
         try:
             created_by_user_id = int(user_info.get('id', 1))
         except (TypeError, ValueError):
             created_by_user_id = 1
+        role = user_info.get('role')
+
+        # 更新已有题目时：与发布/撤回一致，仅创建者、admin、或该学科课程负责人可改规则
+        pid_existing = normalize_problem_id(problem_id)
+        if pid_existing is not None:
+            owner_id_int, sid_int = query_helpers.get_problem_owner_subject(int(pid_existing))
+            is_owner = owner_id_int is not None and owner_id_int == created_by_user_id
+            if role != 'admin' and not is_owner and not can_manage_subject(sid_int):
+                return jsonify({
+                    'success': False,
+                    'message': '没有修改该题目的权限（仅创建者、管理员或对应学科负责人可编辑）',
+                }), 403
+
         set_status_draft = bool(data.get('set_status_draft')) if isinstance(data, dict) else False
         db_id = rule_db.save_rule(
             problem_id, rule,
@@ -1918,17 +1845,24 @@ def export_results():
 @app.route('/api/problems')
 @require_token
 def list_problems():
-    """列出所有问题（优先从数据库读取），支持按关键字、分类和标签简单筛选。"""
+    """列出所有问题（优先从数据库读取），支持按关键字、学科、章节和标签筛选。
+
+    查询参数：
+      - q              关键字（标题/描述/ID 模糊）
+      - subject_id     学科 ID
+      - chapter_id     章节 ID（兼容 category_id 别名）
+      - tag_ids        标签 ID 逗号分隔
+    """
     try:
         keyword = (request.args.get('q') or '').strip()
-        category_id = (request.args.get('category_id') or '').strip() or None
+        subject_id_q = (request.args.get('subject_id') or '').strip() or None
+        chapter_id_q = (request.args.get('chapter_id') or request.args.get('category_id') or '').strip() or None
         tag_ids_param = (request.args.get('tag_ids') or '').strip() or None
 
-        # 优先从数据库读取
-        db_rules = rule_db.list_rules(limit=1000)
-        
+        # 优先从数据库读取（仅已发布题目；草稿只在「我的草稿」）
+        db_rules = rule_db.list_rules(limit=1000, published_only=True)
+
         if db_rules:
-            # 基础列表
             items = [
                 {
                     'id': rule.get('id') or rule['problemId'],
@@ -1943,7 +1877,7 @@ def list_problems():
                 for rule in db_rules
             ]
 
-            # 补充分类与标签信息（SQLAlchemy，map 的 key 为 int）
+            # 补充学科 / 章节 / 标签信息
             try:
                 id_ints = []
                 for it in items:
@@ -1954,7 +1888,7 @@ def list_problems():
                         except (TypeError, ValueError):
                             pass
                 if id_ints:
-                    cat_map, tag_map = query_helpers.get_problems_categories_tags(id_ints)
+                    chap_map, tag_map, sub_map = query_helpers.get_problems_categories_tags(id_ints)
                     for it in items:
                         pid = it.get('id')
                         pid_int = None
@@ -1963,12 +1897,14 @@ def list_problems():
                                 pid_int = int(pid)
                             except (TypeError, ValueError):
                                 pass
-                        it['category'] = cat_map.get(pid_int) if pid_int is not None else None
+                        it['chapter'] = chap_map.get(pid_int) if pid_int is not None else None
+                        it['subject'] = sub_map.get(pid_int) if pid_int is not None else None
+                        # 兼容旧前端字段名 category（实际为 chapter）
+                        it['category'] = it['chapter']
                         it['tags'] = tag_map.get(pid_int, []) if pid_int is not None else []
             except Exception as e:
-                print(f"list_problems 补充分类/标签失败（可忽略）: {e}")
+                print(f"list_problems 补充学科/章节/标签失败（可忽略）: {e}")
 
-            # 关键字筛选
             if keyword:
                 kw = keyword.lower()
                 items = [
@@ -1978,18 +1914,26 @@ def list_problems():
                     or kw in str(item.get('id', ''))
                 ]
 
-            # 分类筛选
-            if category_id:
+            if subject_id_q:
                 try:
-                    cid_int = int(category_id)
+                    sid_int = int(subject_id_q)
                     items = [
                         item for item in items
-                        if item.get('category', {}).get('id') == cid_int
+                        if (item.get('subject') or {}).get('id') == sid_int
                     ]
                 except ValueError:
                     pass
 
-            # 标签筛选（tag_ids 为逗号分隔的 ID 列表，任一匹配即可）
+            if chapter_id_q:
+                try:
+                    cid_int = int(chapter_id_q)
+                    items = [
+                        item for item in items
+                        if (item.get('chapter') or {}).get('id') == cid_int
+                    ]
+                except ValueError:
+                    pass
+
             if tag_ids_param:
                 try:
                     want_ids = {
@@ -2043,7 +1987,7 @@ def get_problem(problem_id):
             return jsonify({'success': False, 'message': '问题不存在'}), 404
         
         # 返回标准格式的数据（兼容 inputFormat 缺失或为 null）
-        input_format = standard_rule.get('inputFormat') or {}
+        input_format = _as_dict(standard_rule.get('inputFormat'))
 
         # 额外查询 problems 表中的状态、可见性、分类与标签等（SQLAlchemy）
         pid_val = standard_rule.get('problemId', problem_id)
@@ -2051,7 +1995,7 @@ def get_problem(problem_id):
             pid_int = int(pid_val) if pid_val is not None else problem_id
         except (TypeError, ValueError):
             pid_int = problem_id
-        status, visibility, category, tags = query_helpers.get_problem_meta(pid_int)
+        status, visibility, chapter, tags, subject = query_helpers.get_problem_meta(pid_int)
         # 题目全文与标题从 problems 表按 id 取（下游格式规则无 description/title 字段）
         problem_description = query_helpers.get_problem_description(pid_int)
         if problem_description is None:
@@ -2074,7 +2018,10 @@ def get_problem(problem_id):
                 'format': input_format.get('format', ''),
                 'status': status,
                 'visibility': visibility,
-                'category': category,
+                'subject': subject,
+                'chapter': chapter,
+                # 兼容旧前端字段名 category（实际为 chapter）
+                'category': chapter,
                 'tags': tags,
                 # 完整规则（用于前端编辑）
                 'rule': standard_rule
@@ -2091,7 +2038,7 @@ def get_problem(problem_id):
 def validate_problem_rule(problem_id: int):
     """
     对指定题目的规则做一次完整性校验，并写入 rule_validations 表。
-    - 仅非 student 角色允许调用（teacher/admin）
+    - 任意已登录用户均可调用（admin / course_lead / teacher）
     - 使用 evaluate_rule_completeness 做结构与表达式约束体检
     - 若存在对应 rule_versions 记录，则同时更新其 validation_status 字段
     返回：
@@ -2105,8 +2052,6 @@ def validate_problem_rule(problem_id: int):
         if not user_info:
             return jsonify({'success': False, 'message': '未登录或会话已失效'}), 401
         role = user_info.get('role', 'teacher')
-        if role == 'student':
-            return jsonify({'success': False, 'message': '学生无权执行规则校验'}), 403
         try:
             user_id = int(user_info.get('id', 0))
         except (TypeError, ValueError):
@@ -2190,8 +2135,6 @@ def validate_problem_conflict(problem_id: int):
         if not user_info:
             return jsonify({'success': False, 'message': '未登录或会话已失效'}), 401
         role = user_info.get('role', 'teacher')
-        if role == 'student':
-            return jsonify({'success': False, 'message': '学生无权执行冲突检测'}), 403
         try:
             user_id = int(user_info.get('id', 0))
         except (TypeError, ValueError):
@@ -2258,86 +2201,6 @@ def validate_problem_conflict(problem_id: int):
         return jsonify({'success': False, 'message': f'规则冲突检测失败: {str(e)}'}), 500
 
 
-@app.route('/api/problems/<int:problem_id>/validate-logic', methods=['POST'])
-@require_token
-def validate_problem_logic(problem_id: int):
-    """
-    对指定题目的规则做一次“逻辑/可执行性”校验，写入 rule_validations 表，validation_type='logic'。
-    评估规则是否有足够大的理论输入空间用于生成测试数据。
-    """
-    try:
-        user_info = g.current_user if hasattr(g, 'current_user') else None
-        if not user_info:
-            return jsonify({'success': False, 'message': '未登录或会话已失效'}), 401
-        role = user_info.get('role', 'teacher')
-        if role == 'student':
-            return jsonify({'success': False, 'message': '学生无权执行逻辑校验'}), 403
-        try:
-            user_id = int(user_info.get('id', 0))
-        except (TypeError, ValueError):
-            user_id = None
-
-        standard_rule = rule_db.get_rule(problem_id)
-        if not standard_rule:
-            return jsonify({'success': False, 'message': '未找到该题目的规则 JSON'}), 404
-
-        result = evaluate_rule_logic(standard_rule)
-        validation_type = result['validation_type']
-        status = result['status']
-        score = float(result['score'])
-        summary = result['summary']
-        issues = result['issues']
-        suggestions = result['suggestions']
-
-        latest_version_id = query_helpers.get_latest_rule_version_id(problem_id)
-
-        from db import extra_queries as _extra_q
-        vid = _extra_q.create_validation(
-            problem_id=problem_id,
-            rule_version_id=latest_version_id,
-            validation_type=validation_type,
-            status=status,
-            score=score,
-            result_summary=summary,
-            result_details={'issues': issues},
-            suggestions=suggestions,
-            validated_by=user_id,
-        )
-
-        if latest_version_id and vid and status in ('failed', 'warning'):
-            query_helpers.update_rule_version_validation_status(latest_version_id, status)
-
-        log_operation(
-            'validate_logic',
-            'problem',
-            problem_id,
-            200,
-            {
-                'problem_id': problem_id,
-                'validation_type': validation_type,
-                'status': status,
-                'score': score,
-            },
-        )
-
-        return jsonify({
-            'success': True,
-            'data': {
-                'id': vid,
-                'problem_id': problem_id,
-                'rule_version_id': latest_version_id,
-                'validation_type': validation_type,
-                'status': status,
-                'score': score,
-                'summary': summary,
-            }
-        })
-    except Exception as e:
-        import traceback
-        print(f"规则逻辑校验异常: {traceback.format_exc()}")
-        return jsonify({'success': False, 'message': f'规则逻辑校验失败: {str(e)}'}), 500
-
-
 @app.route('/api/problems/<int:problem_id>/validate-consistency', methods=['POST'])
 @require_token
 def validate_problem_consistency(problem_id: int):
@@ -2351,8 +2214,6 @@ def validate_problem_consistency(problem_id: int):
         if not user_info:
             return jsonify({'success': False, 'message': '未登录或会话已失效'}), 401
         role = user_info.get('role', 'teacher')
-        if role == 'student':
-            return jsonify({'success': False, 'message': '学生无权执行一致性校验'}), 403
         try:
             user_id = int(user_info.get('id', 0))
         except (TypeError, ValueError):
@@ -2367,7 +2228,7 @@ def validate_problem_consistency(problem_id: int):
         if not problem_text:
             return jsonify({'success': False, 'message': '未找到题目原文，无法进行一致性校验'}), 400
 
-        input_format = standard_rule.get('inputFormat') or {}
+        input_format = _as_dict(standard_rule.get('inputFormat'))
         vars_list = input_format.get('variables') or []
 
         text_lower = problem_text.lower()
@@ -2461,7 +2322,7 @@ def validate_problem_llm(problem_id: int):
     """
     对指定题目使用本地大模型做辅助校验：将题目描述与规则 JSON 发给本地模型（如 Ollama），
     检查一致性、遗漏约束、格式合理性等，结果写入 rule_validations 表，validation_type='llm'。
-    触发方式：前端手动点击「大模型辅助校验」；学生也可调用（仅需登录）。
+    触发方式：前端手动点击「大模型辅助校验」；所有已登录用户均可调用。
     """
     try:
         user_info = g.current_user if hasattr(g, 'current_user') else None
@@ -2542,8 +2403,6 @@ def validate_problem_similarity(problem_id: int):
         if not user_info:
             return jsonify({'success': False, 'message': '未登录或会话已失效'}), 401
         role = user_info.get('role', 'teacher')
-        if role == 'student':
-            return jsonify({'success': False, 'message': '学生无权执行相似度校验'}), 403
         try:
             user_id = int(user_info.get('id', 0))
         except (TypeError, ValueError):
@@ -2637,25 +2496,171 @@ def validate_problem_similarity(problem_id: int):
         return jsonify({'success': False, 'message': f'相似度校验失败: {str(e)}'}), 500
 
 
+def _batch_pick_cell(row, aliases):
+    """按别名顺序读取 Excel 列（大小写/前后空格不敏感），返回去首尾空白后的字符串。"""
+    alias_norm = {_batch_norm_text(a) for a in (aliases or []) if _batch_norm_text(a)}
+    if not alias_norm:
+        return ''
+
+    candidates = []
+    try:
+        if hasattr(row, 'index'):
+            candidates = list(row.index)
+    except Exception:
+        candidates = []
+    # 兜底：确保显式 aliases 仍会被尝试
+    candidates.extend(list(aliases or []))
+
+    seen = set()
+    for key in candidates:
+        key_str = str(key)
+        key_norm = _batch_norm_text(key_str)
+        if not key_norm or key_norm not in alias_norm:
+            continue
+        if key_norm in seen:
+            continue
+        seen.add(key_norm)
+        try:
+            val = row.get(key)
+        except Exception:
+            val = None
+        if val is None:
+            continue
+        text = str(val).strip()
+        if text and text.lower() != 'nan':
+            return text
+    return ''
+
+
+def _batch_norm_text(text: str) -> str:
+    return re.sub(r'\s+', '', str(text or '').strip()).lower()
+
+
+def _batch_has_column(df, aliases) -> bool:
+    """判断 DataFrame 是否存在 aliases 中任一列（大小写/空格不敏感）。"""
+    try:
+        cols_norm = {_batch_norm_text(c) for c in list(df.columns) if _batch_norm_text(c)}
+    except Exception:
+        cols_norm = set()
+    alias_norm = {_batch_norm_text(a) for a in (aliases or []) if _batch_norm_text(a)}
+    return bool(cols_norm & alias_norm)
+
+
+def _build_batch_subject_chapter_resolver(user_info):
+    """构建 subject/chapter 识别器，返回 (resolver, lead_subject_ids_set)。"""
+    role = (user_info or {}).get('role', 'teacher')
+    try:
+        uid = int((user_info or {}).get('id', 0))
+    except (TypeError, ValueError):
+        uid = 0
+
+    subjects = query_helpers.list_subjects(active_only=True) or []
+    chapters = query_helpers.list_chapters(active_only=True) or []
+
+    subject_by_id = {}
+    subject_by_key = {}
+    for s in subjects:
+        sid = s.get('id')
+        if sid is None:
+            continue
+        sid = int(sid)
+        subject_by_id[sid] = s
+        keys = {
+            _batch_norm_text(s.get('name')),
+            _batch_norm_text(s.get('code')),
+            _batch_norm_text(sid),
+        }
+        for k in keys:
+            if k:
+                subject_by_key[k] = sid
+
+    chapter_by_id = {}
+    chapter_by_subject_name = {}
+    chapter_by_name = {}
+    for c in chapters:
+        cid = c.get('id')
+        sid = c.get('subject_id')
+        if cid is None or sid is None:
+            continue
+        cid = int(cid)
+        sid = int(sid)
+        chapter_by_id[cid] = c
+        name_key = _batch_norm_text(c.get('name'))
+        if name_key:
+            chapter_by_subject_name.setdefault((sid, name_key), []).append(c)
+            chapter_by_name.setdefault(name_key, []).append(c)
+        chapter_by_name.setdefault(_batch_norm_text(cid), []).append(c)
+
+    lead_subject_ids = set()
+    if role == 'course_lead':
+        try:
+            lead_subject_ids = {int(x) for x in (query_helpers.get_user_lead_subject_ids(uid) or [])}
+        except Exception:
+            lead_subject_ids = set()
+
+    def resolve(subject_raw: str, chapter_raw: str):
+        subject_id = None
+        chapter_id = None
+
+        # 1) 学科识别（按 id / code / name）—— 最佳努力匹配，未找到时不绑定但不失败行（可在详情页手动设置）
+        if subject_raw:
+            sid = subject_by_key.get(_batch_norm_text(subject_raw))
+            if sid is not None:
+                subject_id = int(sid)
+            # 否则 subject_id 保持 None，未识别的学科不会导致整行失败（name、language 等仍会保存）
+
+        # 2) 章节识别（优先在已识别学科下匹配）
+        if chapter_raw:
+            chap_key = _batch_norm_text(chapter_raw)
+            if subject_id is not None:
+                direct = chapter_by_id.get(int(chapter_raw)) if str(chapter_raw).strip().isdigit() else None
+                if direct is not None:
+                    if int(direct.get('subject_id')) != subject_id:
+                        return None, None, f"章节不属于学科: {chapter_raw}"
+                    chapter_id = int(direct.get('id'))
+                    return subject_id, chapter_id, None
+                matches = chapter_by_subject_name.get((subject_id, chap_key), [])
+                if not matches:
+                    return None, None, f"章节无法识别或不属于学科: {chapter_raw}"
+                chapter_id = int(matches[0].get('id'))
+            else:
+                global_matches = chapter_by_name.get(chap_key, [])
+                if len(global_matches) == 0:
+                    return None, None, f"章节无法识别: {chapter_raw}"
+                if len(global_matches) > 1:
+                    return None, None, f"章节匹配到多个学科，请同时提供 subject: {chapter_raw}"
+                matched = global_matches[0]
+                chapter_id = int(matched.get('id'))
+                subject_id = int(matched.get('subject_id'))
+
+        # 3) 课程负责人权限限制
+        if role == 'course_lead' and subject_id is not None and subject_id not in lead_subject_ids:
+            return None, None, f"无权写入该学科（subject_id={subject_id}）"
+
+        return subject_id, chapter_id, None
+
+    return resolve
+
+
 @app.route('/api/analyze-batch', methods=['POST'])
 @require_token
 def analyze_problem_batch():
     """
     批量解析 Excel 中的题目描述并生成规则。
 
-    Excel 表头约定：
+    Excel 表头约定（列名大小写/空格不敏感，支持中文别名）：
     - description: 题目完整描述（必填）
-    - solutionLanguage: 标准答案语言（可选：c/cpp/java/python）
-    - tags: 逗号分隔的标签（可选）
+    - name/title/题目名称/题目名: 题目标题（可选，优先写入 problems.title 并显示在详情页）
+    - subject/学科/subject_name: 学科（可选；支持 id/code/name 最佳努力匹配，未精确匹配时仍保存题目但不绑定学科，可在详情页手动设置）
+    - chapter/章节/知识点/category: 章节（可选；建议配合 subject 使用）
+    - language/solutionLanguage/语言: 语言（可选：c/cpp/java/python 等，存储到规则的 solutionLanguage 字段）
+    - tags/标签: 逗号/分号分隔的标签（可选）
     """
     try:
         user_info = g.current_user if hasattr(g, 'current_user') else None
         if not user_info:
             return jsonify({'success': False, 'message': '未登录或会话已失效'}), 401
-        role = user_info.get('role', 'teacher')
-        if role == 'student':
-            return jsonify({'success': False, 'message': '学生无权批量导入题目'}), 403
-
+        resolver = _build_batch_subject_chapter_resolver(user_info)
         file = request.files.get('file')
         if not file:
             return jsonify({'success': False, 'message': '请上传包含题目的 Excel 文件（字段 description 必填）'}), 400
@@ -2665,7 +2670,7 @@ def analyze_problem_batch():
         except Exception as e:
             return jsonify({'success': False, 'message': f'读取 Excel 失败: {e}'}), 400
 
-        if 'description' not in df.columns:
+        if not _batch_has_column(df, ['description', '题目描述', '描述']):
             return jsonify({'success': False, 'message': 'Excel 必须包含表头列 description'}), 400
 
         created_by = user_info.get('username', 'teacher')
@@ -2676,19 +2681,44 @@ def analyze_problem_batch():
 
         results = []
         for idx, row in df.iterrows():
-            desc = str(row.get('description') or '').strip()
+            desc = _batch_pick_cell(row, ['description', '题目描述', '描述'])
             if not desc:
                 continue
-            solution_language = str(row.get('solutionLanguage') or '').strip()
-            tags_str = str(row.get('tags') or '').strip()
+            excel_name = _batch_pick_cell(row, ['name', 'title', '题目名称', '题目名'])
+            subject_raw = _batch_pick_cell(row, ['subject', '学科', 'subject_name'])
+            chapter_raw = _batch_pick_cell(row, ['chapter', '章节', '知识点', 'category'])
+            solution_language = _batch_pick_cell(row, ['language', 'solutionLanguage', '语言'])
+            tags_str = _batch_pick_cell(row, ['tags', '标签'])
 
+            row_started = time.time()
+            desc_for_log = desc
             try:
+                subject_id_in, chapter_id_in, classify_err = resolver(subject_raw, chapter_raw)
+                if classify_err:
+                    log_parsing(
+                        problem_id=None,
+                        user_info=user_info,
+                        input_text=desc_for_log or '',
+                        final_rule=None,
+                        status='failed',
+                        error_message=classify_err,
+                        started_at=row_started,
+                        llm_calls=0,
+                    )
+                    results.append({
+                        'row': int(idx) + 2,
+                        'status': 'error',
+                        'message': classify_err,
+                    })
+                    continue
+
                 # 与单题解析保持一致：若首行是「题目描述」，去掉这一行
                 if desc.startswith("题目描述"):
                     # 删除前缀「题目描述」以及紧跟的冒号/空格/换行
                     desc_clean = desc[len("题目描述"):].lstrip(" ：:\n\r\t")
                 else:
                     desc_clean = desc
+                desc_for_log = desc_clean
 
                 # 使用 NLP 解析器生成基础规则（格式无顶层 description；inputFormat.description 由 RuleGenerator 从全文提取「输入格式」段）
                 nlp_result = parse_problem(
@@ -2698,7 +2728,15 @@ def analyze_problem_batch():
                     save_dir=str(PATHS["rules_dir"]),
                 )
                 standard_rule = rule_generator.convert_to_standard_format(nlp_result)
-                input_format = standard_rule.get('inputFormat') or {}
+                standard_rule, _llm_parse_info = maybe_enrich_rule_with_llm(
+                    desc_clean, standard_rule, nlp_result
+                )
+                # 批量导入中 language / solutionLanguage 统一落到规则 JSON 的 solutionLanguage
+                if solution_language:
+                    standard_rule['solutionLanguage'] = solution_language
+                elif 'solutionLanguage' not in standard_rule:
+                    standard_rule['solutionLanguage'] = ''
+                input_format = _as_dict(standard_rule.get('inputFormat'))
 
                 # 保存为草稿题目（与 /api/analyze 中老师路径一致）
                 db_id = rule_db.save_rule(
@@ -2707,9 +2745,21 @@ def analyze_problem_batch():
                     created_by=created_by,
                     created_by_user_id=created_by_user_id,
                     problem_full_description=desc_clean,
-                    problem_title=nlp_result.get('title', ''),
+                    problem_title=excel_name or nlp_result.get('title', ''),
+                    subject_id=subject_id_in,
+                    chapter_id=chapter_id_in,
                 )
                 if not db_id:
+                    log_parsing(
+                        problem_id=None,
+                        user_info=user_info,
+                        input_text=desc_for_log or '',
+                        final_rule=None,
+                        status='failed',
+                        error_message='保存规则到数据库失败',
+                        started_at=row_started,
+                        llm_calls=_llm_calls_from_parse_meta(_llm_parse_info),
+                    )
                     results.append({
                         'row': int(idx) + 2,
                         'status': 'error',
@@ -2720,7 +2770,19 @@ def analyze_problem_batch():
                 standard_rule['problemId'] = str(db_id)
                 rule_path = rule_generator.save_rule(standard_rule)
 
-                # 自动分类 + 标签（包括 Excel 中用户指定的 tags）
+                # 与单题 /api/analyze 一致：写入 parsing_logs，供统计看板「解析次数趋势」统计
+                log_parsing(
+                    problem_id=db_id,
+                    user_info=user_info,
+                    input_text=desc_for_log or '',
+                    final_rule=standard_rule,
+                    status='success',
+                    error_message=None,
+                    started_at=row_started,
+                    llm_calls=_llm_calls_from_parse_meta(_llm_parse_info),
+                )
+
+                # 自动写入 Excel 中用户指定的 tags（学科/章节由用户在题目编辑页选择）
                 tag_names = set()
                 if tags_str:
                     for name in re.split(r'[，,;/]+', tags_str):
@@ -2728,17 +2790,30 @@ def analyze_problem_batch():
                         if name:
                             tag_names.add(name)
                 try:
-                    auto_categorize_and_tag(int(db_id), None, tag_names)
+                    if tag_names:
+                        query_helpers.auto_tag_problem(int(db_id), tag_names)
                 except Exception as e:
-                    print(f'auto_categorize_and_tag in batch failed (ignored): {e}')
+                    print(f'auto_tag_problem in batch failed (ignored): {e}')
 
                 results.append({
                     'row': int(idx) + 2,  # Excel 实际行号（含表头）
                     'status': 'ok',
                     'problemId': str(db_id),
-                    'title': nlp_result.get('title', ''),
+                    'title': excel_name or nlp_result.get('title', ''),
+                    'subject_id': subject_id_in,
+                    'chapter_id': chapter_id_in,
                 })
             except Exception as e:
+                log_parsing(
+                    problem_id=None,
+                    user_info=user_info,
+                    input_text=desc_for_log or '',
+                    final_rule=None,
+                    status='failed',
+                    error_message=str(e),
+                    started_at=row_started,
+                    llm_calls=0,
+                )
                 results.append({
                     'row': int(idx) + 2,
                     'status': 'error',
@@ -2750,6 +2825,246 @@ def analyze_problem_batch():
         import traceback
         print(f'批量解析异常: {traceback.format_exc()}')
         return jsonify({'success': False, 'message': f'批量解析失败: {str(e)}'}), 500
+
+
+@app.route('/api/analyze-batch/stream', methods=['POST'])
+@require_token
+def analyze_problem_batch_stream():
+    """
+    流式批量解析 Excel 中的题目描述并生成规则（NDJSON）。
+
+    支持 name（题目标题）、subject（学科）、language（solutionLanguage）等列。
+    学科匹配为最佳努力：未精确匹配时仍保存题目（title、solutionLanguage 正常存储），仅权限错误才硬失败。
+
+    每行一条 JSON，可能的事件：
+    - {"event": "start",   "total": N}
+    - {"event": "row_start", "index": K, "total": N, "row": R, "preview": "..."}
+    - {"event": "row_done",  "index": K, "total": N, "row": R, "status": "ok|error",
+        "problemId": "...", "title": "...", "message": "..."}
+    - {"event": "done",    "total": N, "ok": X, "failed": Y}
+    - {"event": "error",   "message": "..."}  （整体失败）
+
+    同步完成每行解析后立即 flush 给客户端，提供真实的解析进度。
+    """
+    from flask import Response, stream_with_context
+
+    user_info = g.current_user if hasattr(g, 'current_user') else None
+    if not user_info:
+        return jsonify({'success': False, 'message': '未登录或会话已失效'}), 401
+    resolver = _build_batch_subject_chapter_resolver(user_info)
+    file = request.files.get('file')
+    if not file:
+        return jsonify({'success': False, 'message': '请上传包含题目的 Excel 文件（字段 description 必填）'}), 400
+
+    try:
+        df = pd.read_excel(file)
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'读取 Excel 失败: {e}'}), 400
+
+    if not _batch_has_column(df, ['description', '题目描述', '描述']):
+        return jsonify({'success': False, 'message': 'Excel 必须包含表头列 description'}), 400
+
+    created_by = user_info.get('username', 'teacher')
+    try:
+        created_by_user_id = int(user_info.get('id', 1))
+    except (TypeError, ValueError):
+        created_by_user_id = 1
+
+    # 预先过滤掉空 description 行，便于给出准确的 total 和序号
+    parseable_rows = []
+    for idx, row in df.iterrows():
+        desc = _batch_pick_cell(row, ['description', '题目描述', '描述'])
+        if not desc:
+            continue
+        parseable_rows.append((int(idx), row, desc))
+
+    total = len(parseable_rows)
+
+    def _pack(event: dict) -> str:
+        return json.dumps(event, ensure_ascii=False) + '\n'
+
+    def generate():
+        yield _pack({'event': 'start', 'total': total})
+
+        ok_count = 0
+        fail_count = 0
+        for k, (idx, row, desc) in enumerate(parseable_rows, start=1):
+            excel_row_no = int(idx) + 2  # 含表头
+            excel_name = _batch_pick_cell(row, ['name', 'title', '题目名称', '题目名'])
+            subject_raw = _batch_pick_cell(row, ['subject', '学科', 'subject_name'])
+            chapter_raw = _batch_pick_cell(row, ['chapter', '章节', '知识点', 'category'])
+            solution_language = _batch_pick_cell(row, ['language', 'solutionLanguage', '语言'])
+            tags_str = _batch_pick_cell(row, ['tags', '标签'])
+
+            row_started = time.time()
+            desc_for_log = desc
+
+            # 生成一段预览文本（用于 UI「正在解析…」提示）
+            preview = desc.replace('\n', ' ').strip()
+            if len(preview) > 60:
+                preview = preview[:60] + '…'
+
+            yield _pack({
+                'event': 'row_start',
+                'index': k,
+                'total': total,
+                'row': excel_row_no,
+                'preview': preview,
+            })
+
+            try:
+                subject_id_in, chapter_id_in, classify_err = resolver(subject_raw, chapter_raw)
+                if classify_err:
+                    fail_count += 1
+                    log_parsing(
+                        problem_id=None,
+                        user_info=user_info,
+                        input_text=desc_for_log or '',
+                        final_rule=None,
+                        status='failed',
+                        error_message=classify_err,
+                        started_at=row_started,
+                        llm_calls=0,
+                    )
+                    yield _pack({
+                        'event': 'row_done',
+                        'index': k,
+                        'total': total,
+                        'row': excel_row_no,
+                        'status': 'error',
+                        'message': classify_err,
+                    })
+                    continue
+
+                if desc.startswith('题目描述'):
+                    desc_clean = desc[len('题目描述'):].lstrip(' ：:\n\r\t')
+                else:
+                    desc_clean = desc
+                desc_for_log = desc_clean
+
+                nlp_result = parse_problem(
+                    '题目',
+                    desc_clean,
+                    solution_language=solution_language,
+                    save_dir=str(PATHS['rules_dir']),
+                )
+                standard_rule = rule_generator.convert_to_standard_format(nlp_result)
+                standard_rule, _llm_parse_info = maybe_enrich_rule_with_llm(
+                    desc_clean, standard_rule, nlp_result
+                )
+                # 批量导入中 language / solutionLanguage 统一落到规则 JSON 的 solutionLanguage
+                if solution_language:
+                    standard_rule['solutionLanguage'] = solution_language
+                elif 'solutionLanguage' not in standard_rule:
+                    standard_rule['solutionLanguage'] = ''
+
+                db_id = rule_db.save_rule(
+                    None,
+                    standard_rule,
+                    created_by=created_by,
+                    created_by_user_id=created_by_user_id,
+                    problem_full_description=desc_clean,
+                    problem_title=excel_name or nlp_result.get('title', ''),
+                    subject_id=subject_id_in,
+                    chapter_id=chapter_id_in,
+                )
+                if not db_id:
+                    fail_count += 1
+                    log_parsing(
+                        problem_id=None,
+                        user_info=user_info,
+                        input_text=desc_for_log or '',
+                        final_rule=None,
+                        status='failed',
+                        error_message='保存规则到数据库失败',
+                        started_at=row_started,
+                        llm_calls=_llm_calls_from_parse_meta(_llm_parse_info),
+                    )
+                    yield _pack({
+                        'event': 'row_done',
+                        'index': k,
+                        'total': total,
+                        'row': excel_row_no,
+                        'status': 'error',
+                        'message': '保存规则到数据库失败',
+                    })
+                    continue
+
+                standard_rule['problemId'] = str(db_id)
+                try:
+                    rule_generator.save_rule(standard_rule)
+                except Exception as _e:
+                    pass
+
+                log_parsing(
+                    problem_id=db_id,
+                    user_info=user_info,
+                    input_text=desc_for_log or '',
+                    final_rule=standard_rule,
+                    status='success',
+                    error_message=None,
+                    started_at=row_started,
+                    llm_calls=_llm_calls_from_parse_meta(_llm_parse_info),
+                )
+
+                tag_names = set()
+                if tags_str:
+                    for name in re.split(r'[，,;/]+', tags_str):
+                        name = name.strip()
+                        if name:
+                            tag_names.add(name)
+                try:
+                    if tag_names:
+                        query_helpers.auto_tag_problem(int(db_id), tag_names)
+                except Exception as _e:
+                    print(f'auto_tag_problem in batch stream failed (ignored): {_e}')
+
+                ok_count += 1
+                yield _pack({
+                    'event': 'row_done',
+                    'index': k,
+                    'total': total,
+                    'row': excel_row_no,
+                    'status': 'ok',
+                    'problemId': str(db_id),
+                    'title': excel_name or nlp_result.get('title', ''),
+                    'subject_id': subject_id_in,
+                    'chapter_id': chapter_id_in,
+                })
+            except Exception as e:
+                import traceback
+                print(f'批量流式解析单题异常: {traceback.format_exc()}')
+                fail_count += 1
+                log_parsing(
+                    problem_id=None,
+                    user_info=user_info,
+                    input_text=desc_for_log or '',
+                    final_rule=None,
+                    status='failed',
+                    error_message=str(e),
+                    started_at=row_started,
+                    llm_calls=0,
+                )
+                yield _pack({
+                    'event': 'row_done',
+                    'index': k,
+                    'total': total,
+                    'row': excel_row_no,
+                    'status': 'error',
+                    'message': str(e),
+                })
+
+        yield _pack({
+            'event': 'done',
+            'total': total,
+            'ok': ok_count,
+            'failed': fail_count,
+        })
+
+    resp = Response(stream_with_context(generate()), mimetype='application/x-ndjson')
+    resp.headers['Cache-Control'] = 'no-cache'
+    resp.headers['X-Accel-Buffering'] = 'no'
+    return resp
 
 
 @app.route('/api/problems/<int:problem_id>/similarities')
@@ -2768,20 +3083,34 @@ def list_problem_similarities(problem_id: int):
 def publish_problem(problem_id: int):
     """
     将题目状态从草稿更新为已发布。
-    - 仅非 student 角色允许调用（teacher/admin）
-    - 对应前端 `ProblemDetailView` 中“发布”按钮
+    权限：
+    - admin：任意题目
+    - course_lead：可管理该题目所属学科
+    - teacher：仅可发布自己创建的题目
     """
     try:
         user_info = g.current_user if hasattr(g, 'current_user') else None
         if not user_info:
             return jsonify({'success': False, 'message': '未登录或会话已失效'}), 401
-        role = user_info.get('role', 'teacher')
-        if role == 'student':
-            return jsonify({'success': False, 'message': '学生无权发布题目'}), 403
         try:
             user_id = int(user_info.get('id', 0))
         except (TypeError, ValueError):
             user_id = None
+        role = user_info.get('role')
+
+        # get_problem_meta 返回 (status, visibility, chapter, tags, subject)，不是 dict
+        owner_id_int, sid_int = query_helpers.get_problem_owner_subject(int(problem_id))
+        is_owner = owner_id_int is not None and user_id is not None and owner_id_int == user_id
+        if role != 'admin' and not is_owner and not can_manage_subject(sid_int):
+            return jsonify({'success': False, 'message': '没有发布该题目的权限'}), 403
+
+        # 方案 C：发布前必须归类到学科，章节可选
+        if sid_int is None:
+            return jsonify({
+                'success': False,
+                'code': 'SUBJECT_REQUIRED',
+                'message': '发布前请先在详情页将题目归类到学科',
+            }), 400
 
         affected = query_helpers.publish_problem(problem_id, user_id)
 
@@ -2800,16 +3129,25 @@ def publish_problem(problem_id: int):
 def unpublish_problem(problem_id: int):
     """
     将题目状态从已发布撤回为草稿。
-    - 仅非 student 角色允许调用（teacher/admin）
-    - 对应前端 `ProblemDetailView` 中“撤销发布为草稿”按钮
+    权限：
+    - admin：任意题目
+    - course_lead：可管理该题目所属学科
+    - teacher：仅可撤回自己创建的题目
     """
     try:
         user_info = g.current_user if hasattr(g, 'current_user') else None
         if not user_info:
             return jsonify({'success': False, 'message': '未登录或会话已失效'}), 401
-        role = user_info.get('role', 'teacher')
-        if role == 'student':
-            return jsonify({'success': False, 'message': '学生无权撤销发布'}), 403
+        try:
+            user_id = int(user_info.get('id', 0))
+        except (TypeError, ValueError):
+            user_id = None
+        role = user_info.get('role')
+
+        owner_id_int, sid_int = query_helpers.get_problem_owner_subject(int(problem_id))
+        is_owner = owner_id_int is not None and user_id is not None and owner_id_int == user_id
+        if role != 'admin' and not is_owner and not can_manage_subject(sid_int):
+            return jsonify({'success': False, 'message': '没有撤回该题目发布状态的权限'}), 403
 
         affected = query_helpers.unpublish_problem(problem_id)
 
@@ -2902,51 +3240,113 @@ def get_rule_for_generator(problem_id):
 @app.route('/api/problems/<problem_id>', methods=['DELETE'])
 @require_token
 def delete_problem(problem_id):
-    """删除问题（软删除）"""
+    """
+    删除题目（软删除）。
+
+    权限策略：
+    - admin：任意题目
+    - course_lead：可管理该题目所属学科（subject_leads）的题目
+    - teacher：仅可删除自己创建的题目
+    """
+    stage = "init"
     try:
-        # 从数据库软删除
-        db_success = rule_db.delete_rule(problem_id)
-        
-        # 从文件系统删除（best-effort）：仅删除规则文件，不再依赖“测试用例”文件/逻辑
-        file_success = False
         try:
-            pid = str(problem_id)
+            stage = "parse_problem_id"
+            pid_int = int(problem_id)
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'message': '题目 ID 不合法'}), 400
+
+        stage = "read_current_user"
+        raw_user = getattr(g, 'current_user', None)
+        user = raw_user if isinstance(raw_user, dict) else {}
+        if not user:
+            return jsonify({'success': False, 'message': '未登录或会话已失效'}), 401
+        try:
+            uid = int(user['id']) if 'id' in user else 0
+        except (TypeError, ValueError):
+            uid = 0
+        role = user['role'] if 'role' in user else None
+        stage = "open_db_session"
+        db = SessionLocal()
+        try:
+            stage = "load_problem_row"
+            row = db.execute(
+                select(Problem.id, Problem.created_by, Problem.subject_id, Problem.is_active)
+                .where(Problem.id == pid_int)
+            ).first()
+            if not row or not bool(row.is_active):
+                return jsonify({'success': False, 'message': '题目不存在或已删除'}), 404
+
+            stage = "check_permission"
+            owner_id = row.created_by
+            subject_id = row.subject_id
+            try:
+                owner_id_int = int(owner_id) if owner_id is not None else None
+            except (TypeError, ValueError):
+                owner_id_int = None
+            try:
+                subject_id_int = int(subject_id) if subject_id is not None else None
+            except (TypeError, ValueError):
+                subject_id_int = None
+
+            is_owner = owner_id_int is not None and owner_id_int == uid
+            can_manage = False
+            if role == 'admin':
+                can_manage = True
+            elif is_owner:
+                can_manage = True
+            elif role == 'course_lead' and subject_id_int is not None:
+                try:
+                    stage = "load_lead_subjects"
+                    lead_subject_ids = {int(x) for x in (query_helpers.get_user_lead_subject_ids(uid) or [])}
+                    can_manage = subject_id_int in lead_subject_ids
+                except Exception:
+                    can_manage = False
+            if not can_manage:
+                return jsonify({'success': False, 'message': '没有删除该题目的权限'}), 403
+
+            stage = "soft_delete_db"
+            db.execute(
+                update(Problem)
+                .where(Problem.id == pid_int)
+                .values(is_active=False, updated_at=datetime.utcnow())
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            SessionLocal.remove()
+        
+        # 从文件系统删除（best-effort）：仅删除规则文件，不影响数据库删除结果
+        try:
+            stage = "delete_file"
+            pid = str(pid_int)
             rule_path = PATHS['rules_dir'] / f'{pid}.json'
             if rule_path.exists():
                 os.remove(rule_path)
-                file_success = True
         except Exception:
-            file_success = False
+            pass
         
-        if db_success or file_success:
-            return jsonify({'success': True, 'message': '问题删除成功'})
-        else:
-            return jsonify({'success': False, 'message': '问题删除失败'})
+        try:
+            stage = "log_operation"
+            log_operation('delete_problem', 'problem', pid_int, 200, {'problem_id': pid_int})
+        except Exception:
+            pass
+        stage = "done"
+        return jsonify({'success': True, 'message': '问题删除成功'})
     except Exception as e:
         import traceback
         print(f"删除问题异常: {traceback.format_exc()}")
-        return jsonify({'success': False, 'message': f'删除失败: {str(e)}'})
-
-
-@app.route('/api/statistics')
-@require_token
-def get_statistics():
-    """获取统计信息"""
-    try:
-        # 本项目不生成/执行测试用例，因此“用例统计”恒为 0
-        total_problems = len(rule_db.list_rules(limit=100000))
         return jsonify({
-            'success': True,
-            'data': {
-                'total_problems': total_problems,
-                'total_cases': 0,
-                'successful_cases': 0,
-                'failed_cases': 0,
-                'success_rate': 0.0,
-            }
-        })
-    except Exception as e:
-        return jsonify({'success': False, 'message': f'获取统计失败: {str(e)}'})
+            'success': False,
+            'message': f'删除失败(stage={stage}): {str(e)}'
+        }), 500
+
+
+# 注：原 /api/statistics 返回的是与「测试用例数据」相关的占位统计，
+# 本系统不生成测试用例数据，统计接口现统一由 /api/dashboard/statistics
+# 提供（仅围绕题目 / 规则 / 校验 / 学科 / 章节）。
 
 
 @app.route('/api/my-drafts')
@@ -2965,7 +3365,14 @@ def my_drafts():
         except (TypeError, ValueError):
             return jsonify({'success': False, 'message': '用户信息异常'}), 400
 
-        data = query_helpers.list_my_drafts(user_id)
+        subject_id_q = (request.args.get('subject_id') or '').strip()
+        sid = None
+        if subject_id_q:
+            try:
+                sid = int(subject_id_q)
+            except ValueError:
+                pass
+        data = query_helpers.list_my_drafts(user_id, subject_id=sid)
         return jsonify({'success': True, 'data': data})
     except Exception as e:
         print(f"查询草稿失败（可忽略）: {e}")
@@ -3101,16 +3508,325 @@ def api_export_history():
 @app.route('/api/categories')
 @require_token
 def api_categories():
-    """
-    题目分类列表（用于前端筛选），简单返回 id + name。
-    若表不存在或查询失败，返回空列表但 success=true，便于前端降级。
-    """
+    """[已弃用] 旧的「分类」列表接口，现等价于章节列表（chapters）。
+    新代码请优先使用 /api/chapters；本接口仅为兼容旧前端保留。"""
     try:
         rows = query_helpers.list_categories()
         return jsonify({'success': True, 'data': rows})
     except Exception as e:
         print(f"获取分类失败（可忽略）: {e}")
         return jsonify({'success': True, 'data': []})
+
+
+# ---------------------------------------------------------------------------
+# 学科 / 章节 / 学科负责人 管理 API
+# ---------------------------------------------------------------------------
+
+
+@app.route('/api/me/lead-subjects', methods=['GET'])
+@require_token
+def api_my_lead_subjects():
+    """
+    返回当前登录用户作为「课程负责人」可管理的学科 ID 列表。
+
+    - admin：返回所有 active 学科 ID（视为全权限）
+    - course_lead：返回 subject_leads 表里被授权的学科 ID
+    - teacher：返回空数组
+
+    响应：{ success: true, data: { subject_ids: [1,2,3], role: 'admin' } }
+    """
+    try:
+        user = getattr(g, 'current_user', None) or {}
+        role = user.get('role')
+        try:
+            uid = int(user.get('id', 0))
+        except (TypeError, ValueError):
+            uid = 0
+
+        if role == 'admin':
+            try:
+                subjects = query_helpers.list_subjects(active_only=True) or []
+            except Exception:
+                subjects = []
+            ids = [int(s.get('id')) for s in subjects if s.get('id') is not None]
+            return jsonify({'success': True, 'data': {'role': role, 'subject_ids': ids}})
+
+        if role == 'course_lead' and uid > 0:
+            try:
+                ids = list(query_helpers.get_user_lead_subject_ids(uid) or [])
+            except Exception:
+                ids = []
+            return jsonify({'success': True, 'data': {'role': role, 'subject_ids': [int(i) for i in ids]}})
+
+        return jsonify({'success': True, 'data': {'role': role or 'teacher', 'subject_ids': []}})
+    except Exception as e:
+        print(f"api_my_lead_subjects 异常: {e}")
+        return jsonify({'success': True, 'data': {'role': 'teacher', 'subject_ids': []}})
+
+
+@app.route('/api/subjects', methods=['GET'])
+@require_token
+def api_list_subjects():
+    """学科列表。
+    - active_only=1（默认）仅返回启用学科，admin 可传 active_only=0 查看全部。
+    """
+    try:
+        active_only = request.args.get('active_only', '1') != '0'
+        rows = query_helpers.list_subjects(active_only=active_only)
+        return jsonify({'success': True, 'data': rows})
+    except Exception as e:
+        print(f"获取学科列表失败（可忽略）: {e}")
+        return jsonify({'success': True, 'data': []})
+
+
+@app.route('/api/subjects', methods=['POST'])
+@require_token
+def api_create_subject():
+    """新建学科：仅 admin。body: { name, code?, description?, sort_order? }"""
+    if not require_admin():
+        return jsonify({'success': False, 'message': '仅管理员可以创建学科'}), 403
+    data = request.get_json() or {}
+    name = (data.get('name') or '').strip()
+    if not name:
+        return jsonify({'success': False, 'message': '学科名称不能为空'}), 400
+    user = getattr(g, 'current_user', None)
+    try:
+        uid = int(user.get('id', 0)) if user else None
+    except (TypeError, ValueError):
+        uid = None
+    sid = query_helpers.create_subject(
+        name=name,
+        code=(data.get('code') or '').strip() or None,
+        description=(data.get('description') or '').strip() or None,
+        sort_order=int(data.get('sort_order') or 0),
+        created_by=uid,
+    )
+    if sid is None:
+        return jsonify({'success': False, 'message': '创建学科失败'}), 500
+    log_operation('create_subject', 'subject', sid, 200, {'name': name})
+    return jsonify({'success': True, 'data': {'id': sid}, 'message': '学科已创建'})
+
+
+@app.route('/api/subjects/<int:subject_id>', methods=['PUT'])
+@require_token
+def api_update_subject(subject_id: int):
+    """更新学科：admin 或该学科的课程负责人均可。"""
+    if not can_manage_subject(subject_id):
+        return jsonify({'success': False, 'message': '无权限管理该学科'}), 403
+    data = request.get_json() or {}
+    ok = query_helpers.update_subject(
+        subject_id,
+        name=(data.get('name') or '').strip() or None,
+        code=(data.get('code') if 'code' in data else None),
+        description=(data.get('description') if 'description' in data else None),
+        sort_order=data.get('sort_order'),
+        is_active=data.get('is_active'),
+    )
+    if not ok:
+        return jsonify({'success': False, 'message': '学科不存在或更新失败'}), 400
+    log_operation('update_subject', 'subject', subject_id, 200, data)
+    return jsonify({'success': True, 'message': '学科已更新'})
+
+
+@app.route('/api/subjects/<int:subject_id>', methods=['DELETE'])
+@require_token
+def api_delete_subject(subject_id: int):
+    """逻辑删除学科：仅 admin。"""
+    if not require_admin():
+        return jsonify({'success': False, 'message': '仅管理员可以停用学科'}), 403
+    ok = query_helpers.delete_subject(subject_id)
+    if not ok:
+        return jsonify({'success': False, 'message': '学科不存在或操作失败'}), 400
+    log_operation('delete_subject', 'subject', subject_id, 200, None)
+    return jsonify({'success': True, 'message': '学科已停用'})
+
+
+@app.route('/api/subjects/<int:subject_id>/leads', methods=['GET'])
+@require_token
+def api_list_subject_leads(subject_id: int):
+    """查看某学科的课程负责人列表。"""
+    rows = query_helpers.list_subject_leads(subject_id=subject_id)
+    return jsonify({'success': True, 'data': rows})
+
+
+@app.route('/api/subjects/<int:subject_id>/leads', methods=['POST'])
+@require_token
+def api_grant_subject_lead(subject_id: int):
+    """授权某用户成为指定学科的课程负责人：仅 admin。body: { user_id }"""
+    if not require_admin():
+        return jsonify({'success': False, 'message': '仅管理员可授权课程负责人'}), 403
+    data = request.get_json() or {}
+    try:
+        user_id = int(data.get('user_id'))
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': 'user_id 不合法'}), 400
+    granter = getattr(g, 'current_user', None)
+    try:
+        granted_by = int(granter.get('id', 0)) if granter else None
+    except (TypeError, ValueError):
+        granted_by = None
+    ok = query_helpers.grant_subject_lead(subject_id, user_id, granted_by=granted_by)
+    if not ok:
+        return jsonify({'success': False, 'message': '授权失败，请检查学科与用户是否存在'}), 400
+    log_operation('grant_subject_lead', 'subject', subject_id, 200, {'user_id': user_id})
+    return jsonify({'success': True, 'message': '已授权课程负责人'})
+
+
+@app.route('/api/subjects/<int:subject_id>/leads/<int:user_id>', methods=['DELETE'])
+@require_token
+def api_revoke_subject_lead(subject_id: int, user_id: int):
+    """撤销某用户对指定学科的课程负责人授权：仅 admin。"""
+    if not require_admin():
+        return jsonify({'success': False, 'message': '仅管理员可撤销授权'}), 403
+    ok = query_helpers.revoke_subject_lead(subject_id, user_id)
+    if not ok:
+        return jsonify({'success': False, 'message': '撤销失败'}), 400
+    log_operation('revoke_subject_lead', 'subject', subject_id, 200, {'user_id': user_id})
+    return jsonify({'success': True, 'message': '已撤销负责人授权'})
+
+
+@app.route('/api/chapters', methods=['GET'])
+@require_token
+def api_list_chapters():
+    """章节/知识点列表，按学科过滤。query: subject_id?"""
+    subject_id = request.args.get('subject_id', type=int)
+    rows = query_helpers.list_chapters(subject_id=subject_id)
+    return jsonify({'success': True, 'data': rows})
+
+
+@app.route('/api/chapters', methods=['POST'])
+@require_token
+def api_create_chapter():
+    """创建章节/知识点：admin 或对应学科的课程负责人。
+    body: { subject_id, name, parent_id?, description?, sort_order? }
+    """
+    data = request.get_json() or {}
+    try:
+        subject_id = int(data.get('subject_id'))
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': 'subject_id 不合法'}), 400
+    if not can_manage_subject(subject_id):
+        return jsonify({'success': False, 'message': '无权限在该学科下创建章节'}), 403
+    name = (data.get('name') or '').strip()
+    if not name:
+        return jsonify({'success': False, 'message': '章节名称不能为空'}), 400
+    user = getattr(g, 'current_user', None)
+    try:
+        uid = int(user.get('id', 0)) if user else None
+    except (TypeError, ValueError):
+        uid = None
+    parent_id = data.get('parent_id')
+    try:
+        parent_id_int = int(parent_id) if parent_id else None
+    except (TypeError, ValueError):
+        parent_id_int = None
+    cid = query_helpers.create_chapter(
+        subject_id=subject_id,
+        name=name,
+        parent_id=parent_id_int,
+        description=(data.get('description') or '').strip() or None,
+        sort_order=int(data.get('sort_order') or 0),
+        created_by=uid,
+    )
+    if cid is None:
+        return jsonify({'success': False, 'message': '创建章节失败'}), 500
+    log_operation('create_chapter', 'chapter', cid, 200, {'subject_id': subject_id, 'name': name})
+    return jsonify({'success': True, 'data': {'id': cid}, 'message': '章节已创建'})
+
+
+@app.route('/api/chapters/<int:chapter_id>', methods=['PUT'])
+@require_token
+def api_update_chapter(chapter_id: int):
+    """更新章节：admin 或对应学科的课程负责人。"""
+    rows = query_helpers.list_chapters(subject_id=None, active_only=False)
+    target = next((r for r in rows if r['id'] == chapter_id), None)
+    if not target:
+        return jsonify({'success': False, 'message': '章节不存在'}), 404
+    if not can_manage_subject(target.get('subject_id')):
+        return jsonify({'success': False, 'message': '无权限管理该章节所在学科'}), 403
+    data = request.get_json() or {}
+    ok = query_helpers.update_chapter(
+        chapter_id,
+        name=(data.get('name') or '').strip() or None,
+        description=(data.get('description') if 'description' in data else None),
+        sort_order=data.get('sort_order'),
+        is_active=data.get('is_active'),
+    )
+    if not ok:
+        return jsonify({'success': False, 'message': '章节不存在或更新失败'}), 400
+    log_operation('update_chapter', 'chapter', chapter_id, 200, data)
+    return jsonify({'success': True, 'message': '章节已更新'})
+
+
+@app.route('/api/chapters/<int:chapter_id>', methods=['DELETE'])
+@require_token
+def api_delete_chapter(chapter_id: int):
+    """逻辑删除章节：admin 或对应学科的课程负责人。"""
+    rows = query_helpers.list_chapters(subject_id=None, active_only=False)
+    target = next((r for r in rows if r['id'] == chapter_id), None)
+    if not target:
+        return jsonify({'success': False, 'message': '章节不存在'}), 404
+    if not can_manage_subject(target.get('subject_id')):
+        return jsonify({'success': False, 'message': '无权限管理该章节所在学科'}), 403
+    ok = query_helpers.delete_chapter(chapter_id)
+    if not ok:
+        return jsonify({'success': False, 'message': '操作失败'}), 400
+    log_operation('delete_chapter', 'chapter', chapter_id, 200, None)
+    return jsonify({'success': True, 'message': '章节已停用'})
+
+
+@app.route('/api/problems/<int:problem_id>/classification', methods=['PUT'])
+@require_token
+def api_update_problem_classification(problem_id: int):
+    """更新题目所属学科与章节。
+    body: { subject_id?: int|null, chapter_id?: int|null }
+    权限：题目作者本人 / admin / 该题目当前学科或目标学科的课程负责人。
+    """
+    data = request.get_json() or {}
+    new_subject_id = data.get('subject_id')
+    new_chapter_id = data.get('chapter_id')
+    if new_subject_id is not None and new_subject_id != '':
+        try:
+            new_subject_id = int(new_subject_id)
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'message': 'subject_id 不合法'}), 400
+    else:
+        new_subject_id = None
+    if new_chapter_id is not None and new_chapter_id != '':
+        try:
+            new_chapter_id = int(new_chapter_id)
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'message': 'chapter_id 不合法'}), 400
+    else:
+        new_chapter_id = None
+
+    user = getattr(g, 'current_user', None)
+    if not user:
+        return jsonify({'success': False, 'message': '未登录'}), 401
+    role = user.get('role')
+    try:
+        uid = int(user.get('id', 0))
+    except (TypeError, ValueError):
+        uid = 0
+
+    owner_id, current_subject_id = query_helpers.get_problem_owner_subject(problem_id)
+    if owner_id is None:
+        return jsonify({'success': False, 'message': '题目不存在'}), 404
+
+    allowed = (role == 'admin' or owner_id == uid
+               or can_manage_subject(current_subject_id)
+               or (new_subject_id is not None and can_manage_subject(new_subject_id)))
+    if not allowed:
+        return jsonify({'success': False, 'message': '无权限修改该题目的学科/章节'}), 403
+
+    ok = query_helpers.update_problem_subject_chapter(problem_id, new_subject_id, new_chapter_id)
+    if not ok:
+        return jsonify({'success': False, 'message': '更新失败'}), 400
+    log_operation('update_problem_classification', 'problem', problem_id, 200, {
+        'subject_id': new_subject_id,
+        'chapter_id': new_chapter_id,
+    })
+    return jsonify({'success': True, 'message': '题目归属已更新'})
 
 
 @app.route('/api/tags')
@@ -3168,15 +3884,91 @@ def api_set_problem_tags(problem_id):
         return jsonify({'success': False, 'message': str(e)}), 500
 
 
+@app.route('/api/problems/<int:problem_id>/basic', methods=['PUT'])
+@require_token
+def api_update_problem_basic(problem_id: int):
+    """
+    修改题目的基本信息（目前仅支持标题，后续可扩展 description/difficulty）。
+    body: { "title": "..." }
+    - 仅 admin / course_lead / teacher 在登录后可调用
+    - 标题最长 200，去首尾空白，空字符串视为无效
+    """
+    user = getattr(g, 'current_user', None) or {}
+    try:
+        uid = int(user.get('id', 0))
+    except (TypeError, ValueError):
+        uid = 0
+    role = user.get('role')
+
+    payload = request.get_json(silent=True) or {}
+    title_raw = payload.get('title')
+    if title_raw is None:
+        return jsonify({'success': False, 'message': '没有需要修改的字段'}), 400
+
+    title = str(title_raw).strip()
+    if not title:
+        return jsonify({'success': False, 'message': '题目标题不能为空'}), 400
+    if len(title) > 200:
+        title = title[:200]
+
+    db = None
+    try:
+        from db.session import SessionLocal
+        from db.models import Problem
+        from sqlalchemy import select
+        from datetime import datetime as _dt
+        db = SessionLocal()
+        prob = db.scalars(select(Problem).where(Problem.id == problem_id)).first()
+        if not prob or not prob.is_active:
+            return jsonify({'success': False, 'message': '题目不存在'}), 404
+
+        try:
+            owner_id_int = int(prob.created_by) if prob.created_by is not None else None
+        except (TypeError, ValueError):
+            owner_id_int = None
+        try:
+            sid_int = int(prob.subject_id) if getattr(prob, 'subject_id', None) is not None else None
+        except (TypeError, ValueError):
+            sid_int = None
+        is_owner = owner_id_int is not None and owner_id_int == uid
+        if role != 'admin' and not is_owner and not can_manage_subject(sid_int):
+            return jsonify({'success': False, 'message': '没有修改该题目的权限'}), 403
+
+        prob.title = title
+        try:
+            prob.updated_by = int(user.get('id')) if user and user.get('id') is not None else prob.updated_by
+        except (TypeError, ValueError):
+            pass
+        prob.updated_at = _dt.utcnow()
+        db.commit()
+        return jsonify({
+            'success': True,
+            'data': {'problemId': problem_id, 'title': title},
+            'message': '标题已更新',
+        })
+    except Exception as e:
+        if db:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        import traceback
+        traceback.print_exc()
+        return jsonify({'success': False, 'message': str(e)}), 500
+    finally:
+        if db:
+            SessionLocal.remove()
+
+
 @app.route('/api/dashboard/statistics')
 @require_token
 def dashboard_statistics():
     """
     仪表盘统计数据：
     - 题目总数
-    - 按分类的题目数量
+    - 按学科 / 章节的题目数量
     - 标签 TopN 使用次数
-    - 规则校验按状态/类型分布
+    - 规则校验按状态/类型分布、按日折线、按时间段饼图
     """
     try:
         data = query_helpers.dashboard_statistics()
@@ -3185,6 +3977,8 @@ def dashboard_statistics():
         print(f"dashboard_statistics 失败（可忽略）: {e}")
         return jsonify({'success': True, 'data': {
             'total_problems': 0,
+            'problems_by_subject': [],
+            'problems_by_chapter': [],
             'problems_by_category': [],
             'top_tags': [],
             'validations_by_status': [],
@@ -3203,10 +3997,12 @@ from db import extra_queries
 def api_list_templates():
     name = request.args.get('name', '').strip() or None
     category = request.args.get('category', '').strip() or None
+    subject_id = request.args.get('subject_id', type=int)
     try:
-        data = extra_queries.list_templates(name=name, category=category)
+        data = extra_queries.list_templates(name=name, category=category, subject_id=subject_id)
         return jsonify({'success': True, 'data': data})
     except Exception as e:
+        print(f"获取模板列表失败（可忽略）: {e}")
         return jsonify({'success': True, 'data': []})
 
 
@@ -3235,6 +4031,14 @@ def api_create_template():
         is_builtin = data.get('is_builtin')
         if is_builtin is not None:
             is_builtin = bool(is_builtin)
+        subject_id = data.get('subject_id')
+        if subject_id is not None and subject_id != '':
+            try:
+                subject_id = int(subject_id)
+            except (TypeError, ValueError):
+                subject_id = None
+        else:
+            subject_id = None
         user_id = None
         if hasattr(g, 'current_user') and g.current_user:
             try:
@@ -3242,8 +4046,9 @@ def api_create_template():
             except (TypeError, ValueError):
                 pass
         tid = extra_queries.create_template(
-            name, template_json, category=category, description=description, created_by_user_id=user_id,
-            parameters=parameters, usage_example=usage_example, rating=rating, is_builtin=is_builtin,
+            name, template_json, category=category, subject_id=subject_id, description=description,
+            created_by_user_id=user_id, parameters=parameters, usage_example=usage_example,
+            rating=rating, is_builtin=is_builtin,
         )
         if tid is None:
             return jsonify({'success': False, 'message': '创建失败，请检查 rule_templates 表是否存在'}), 500
@@ -3270,12 +4075,7 @@ def api_template_detail(tid):
         except Exception as e:
             return jsonify({'success': False, 'message': str(e)}), 500
 
-    # 下面的修改 / 删除仅允许管理员或教师；学生只读
-    user = getattr(g, 'current_user', None)
-    role = user.get('role', 'teacher') if user else 'teacher'
-    if role == 'student':
-        return jsonify({'success': False, 'message': '学生无权修改或删除模板'}), 403
-
+    # 模板的修改 / 删除允许任意已登录用户（admin / course_lead / teacher）
     if request.method == 'PUT':
         data = request.get_json() or {}
         name = (data.get('name') or '').strip() or None
@@ -3294,12 +4094,22 @@ def api_template_detail(tid):
         is_builtin = data.get('is_builtin', None)
         if is_builtin is not None:
             is_builtin = bool(is_builtin)
+        subject_id = None
+        if 'subject_id' in data:
+            sid_raw = data.get('subject_id')
+            if sid_raw is None or sid_raw == '':
+                subject_id = 0  # 0 用作"清空"标记，下面单独处理
+            else:
+                try:
+                    subject_id = int(sid_raw)
+                except (TypeError, ValueError):
+                    return jsonify({'success': False, 'message': 'subject_id 不合法'}), 400
         if (name is None and template_json is None and category is None and description is None
-                and is_active is None and parameters is None and usage_example is None and rating is None and is_builtin is None):
+                and is_active is None and parameters is None and usage_example is None and rating is None
+                and is_builtin is None and subject_id is None):
             return jsonify({'success': False, 'message': '没有提供需要更新的字段'}), 400
         try:
-            ok = extra_queries.update_template(
-                tid,
+            update_kwargs = dict(
                 name=name,
                 template_json=template_json,
                 category=category,
@@ -3310,6 +4120,10 @@ def api_template_detail(tid):
                 rating=rating,
                 is_builtin=is_builtin,
             )
+            if subject_id is not None:
+                # 0 表示清空 subject_id（系统级），其它正整数表示绑定到该学科
+                update_kwargs['subject_id'] = subject_id if subject_id > 0 else None
+            ok = extra_queries.update_template(tid, **update_kwargs)
             if not ok:
                 return jsonify({'success': False, 'message': '模板不存在或更新失败'}), 400
             return jsonify({'success': True, 'message': '模板已更新'})
@@ -3340,6 +4154,80 @@ def api_template_apply(tid):
         return jsonify({'success': False, 'message': str(e)}), 500
 
 
+@app.route('/api/templates/<int:tid>/apply-to-new', methods=['POST'])
+@require_token
+def api_template_apply_to_new(tid):
+    """
+    将模板应用到一个新创建的草稿题目：
+    - 入参：{ description: str(必填), title?: str(可选，留空用默认) }
+    - 逻辑：读模板 → 以 template_json 作为 rule_json → 通过 rule_db.save_rule
+      创建新的 draft 题目 → 使用次数 +1 → 返回 { problemId }
+    - 仅已登录用户（admin / course_lead / teacher）可使用
+    """
+    user = getattr(g, 'current_user', None)
+    payload = request.get_json(silent=True) or {}
+    description = (payload.get('description') or '').strip()
+    title = (payload.get('title') or '').strip()
+    if not description:
+        return jsonify({'success': False, 'message': '请输入题目描述'}), 400
+
+    try:
+        tpl = extra_queries.get_template(tid)
+        if not tpl:
+            return jsonify({'success': False, 'message': '模板不存在'}), 404
+        if not tpl.get('is_active', True):
+            return jsonify({'success': False, 'message': '该模板已停用，无法应用'}), 400
+
+        raw_tpl_json = tpl.get('template_json')
+        if isinstance(raw_tpl_json, str):
+            try:
+                rule_json = json.loads(raw_tpl_json) if raw_tpl_json.strip() else {}
+            except Exception:
+                return jsonify({'success': False, 'message': '模板 JSON 解析失败，无法应用'}), 400
+        elif isinstance(raw_tpl_json, dict):
+            rule_json = dict(raw_tpl_json)
+        else:
+            rule_json = {}
+
+        # 标题为空时给一个友好的默认值
+        if not title:
+            title = f"未命名题目 {datetime.now().strftime('%Y%m%d-%H%M%S')}"
+
+        # 统一下游格式：problemId 会在 save_rule 内置为新 ID
+        rule_json.pop('title', None)
+        rule_json.pop('description', None)
+
+        creator_name = (user.get('username') if user else 'teacher') or 'teacher'
+        creator_id = (user.get('id') if user else None)
+
+        new_id = rule_db.save_rule(
+            None,
+            rule_json,
+            created_by=creator_name,
+            created_by_user_id=creator_id,
+            set_status_draft=True,
+            problem_full_description=description,
+            problem_title=title,
+        )
+        if not new_id:
+            return jsonify({'success': False, 'message': '创建题目失败'}), 500
+
+        try:
+            extra_queries.increment_template_use_count(tid)
+        except Exception:
+            pass
+
+        return jsonify({
+            'success': True,
+            'data': {'problemId': new_id, 'title': title},
+            'message': '已基于模板创建新题目草稿',
+        })
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
 @app.route('/api/templates/<int:tid>/rate', methods=['PUT'])
 @require_token
 def api_template_rate(tid):
@@ -3366,8 +4254,8 @@ def api_template_rate(tid):
 @require_token
 def api_recommend_templates_for_problem(pid: int):
     """
-    根据题目的分类或标签推荐规则模板：
-    - 若 problems.category_id 与模板 category 匹配，则优先返回
+    根据题目所属学科推荐规则模板：
+    - 若 problems.subject_id 与模板 subject_id 匹配（含系统级模板），则优先返回
     - 否则返回启用状态下使用次数最多的若干模板
     """
     try:
@@ -3415,11 +4303,30 @@ def api_get_validation(vid):
 @app.route('/api/versions')
 @require_token
 def api_list_versions():
+    """
+    规则版本列表主接口：
+    - GET /api/versions
+    - 可选 query：problem_id（按题目筛选）
+    """
     problem_id = request.args.get('problem_id', '').strip() or None
     try:
         data = extra_queries.list_versions(problem_id=problem_id)
         return jsonify({'success': True, 'data': data})
     except Exception as e:
+        return jsonify({'success': True, 'data': []})
+
+
+@app.route('/api/problems/<int:problem_id>/versions')
+@require_token
+def api_list_versions_by_problem(problem_id: int):
+    """
+    兼容 REST 风格版本列表接口：
+    - GET /api/problems/<problem_id>/versions
+    """
+    try:
+        data = extra_queries.list_versions(problem_id=str(problem_id))
+        return jsonify({'success': True, 'data': data})
+    except Exception:
         return jsonify({'success': True, 'data': []})
 
 
@@ -3445,27 +4352,60 @@ def api_rollback_version(vid: int):
     - 使用该快照覆盖当前题目的规则（problems.rule_json）
     - 在 rule_versions 中写入一条新的版本记录，标记为回滚产生的版本
     """
+    import traceback
+
     try:
         version = extra_queries.get_version(vid)
         if not version:
             return jsonify({'success': False, 'message': '版本不存在'}), 404
+        if not isinstance(version, dict):
+            return jsonify({'success': False, 'message': f'版本数据格式异常: {type(version).__name__}'}), 500
 
         problem_id = version.get('problem_id')
+        if problem_id is None:
+            return jsonify({'success': False, 'message': '版本记录缺少 problem_id，无法回滚'}), 400
+
         snapshot = version.get('rule_json')
         if snapshot is None:
             return jsonify({'success': False, 'message': '该版本没有规则快照，无法回滚'}), 400
+        if isinstance(snapshot, str):
+            try:
+                snapshot = json.loads(snapshot) if snapshot.strip() else {}
+            except Exception:
+                return jsonify({'success': False, 'message': '版本快照 JSON 无法解析'}), 400
+        if not isinstance(snapshot, dict):
+            return jsonify({'success': False, 'message': '版本快照必须是 JSON 对象（不能是纯数组）'}), 400
 
         user_info = g.current_user if hasattr(g, 'current_user') else {}
+        if not isinstance(user_info, dict):
+            user_info = {}
         try:
             user_id = int(user_info.get('id', 1))
         except (TypeError, ValueError):
             user_id = 1
+        role = user_info.get('role')
 
-        # 使用快照覆盖当前规则（底层会更新 problems 表）
-        db_id = rule_db.save_rule(problem_id, snapshot, created_by=user_info.get('username', 'teacher'),
-                                  created_by_user_id=user_id)
+        # get_problem_meta 返回的是元组，不是 dict；权限用专用接口取创建者与学科
+        owner_id_int, sid_int = query_helpers.get_problem_owner_subject(int(problem_id))
+        is_owner = owner_id_int is not None and owner_id_int == user_id
+        if role != 'admin' and not is_owner and not can_manage_subject(sid_int):
+            return jsonify({'success': False, 'message': '没有回滚该题目版本的权限'}), 403
+
+        # 使用快照覆盖当前规则（raise_on_error 便于把数据库真实错误返回给前端）
+        try:
+            db_id = rule_db.save_rule(
+                problem_id,
+                snapshot,
+                created_by=user_info.get('username', 'teacher'),
+                created_by_user_id=user_id,
+                raise_on_error=True,
+            )
+        except Exception as e:
+            traceback.print_exc()
+            return jsonify({'success': False, 'message': f'保存规则失败: {e}'}), 500
+
         if not db_id:
-            return jsonify({'success': False, 'message': '回滚失败，保存规则时出错'}), 500
+            return jsonify({'success': False, 'message': '回滚失败：保存规则未返回题目 ID'}), 500
 
         # 写入一条新的版本记录，标记为回滚产生
         try:
@@ -3485,6 +4425,7 @@ def api_rollback_version(vid: int):
                 )
             except Exception as e:
                 print(f'create_version on rollback failed: {e}')
+                traceback.print_exc()
 
         log_operation('rollback_version', 'rule', db_id, 200, {
             'from_version_id': vid,
@@ -3498,6 +4439,7 @@ def api_rollback_version(vid: int):
             'versionId': new_vid,
         })
     except Exception as e:
+        traceback.print_exc()
         return jsonify({'success': False, 'message': str(e)}), 500
 
 

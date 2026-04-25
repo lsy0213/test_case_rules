@@ -27,6 +27,44 @@
                 <el-option label="Python" value="python" />
               </el-select>
             </el-form-item>
+            <el-form-item label="学科（建议选择，发布前必填）">
+              <el-select
+                v-model="selectedSubjectId"
+                placeholder="选择学科（可稍后在详情页补选）"
+                style="width: 260px"
+                clearable
+                filterable
+                :loading="loadingClassify"
+                @change="onSubjectChange"
+              >
+                <el-option
+                  v-for="s in subjectOptions"
+                  :key="s.id"
+                  :label="s.name + (s.code ? `（${s.code}）` : '')"
+                  :value="s.id"
+                />
+              </el-select>
+              <span v-if="subjectOptions.length === 0 && !loadingClassify" class="muted classify-hint">
+                当前没有可选学科，请联系管理员配置后再归类。
+              </span>
+            </el-form-item>
+            <el-form-item label="章节 / 知识点（可选）">
+              <el-select
+                v-model="selectedChapterId"
+                :placeholder="selectedSubjectId ? '选择章节 / 知识点' : '请先选择学科'"
+                style="width: 260px"
+                clearable
+                filterable
+                :disabled="!selectedSubjectId"
+              >
+                <el-option
+                  v-for="c in chapterOptions"
+                  :key="c.id"
+                  :label="c.name"
+                  :value="c.id"
+                />
+              </el-select>
+            </el-form-item>
             <el-form-item>
               <el-button
                 type="primary"
@@ -156,12 +194,12 @@
             </el-timeline>
 
             <h4 class="rule-section-title">约束条件</h4>
-            <div v-if="(analysis.constraints || []).length === 0" class="muted">
+            <div v-if="displayConstraints.length === 0" class="muted">
               未识别到约束条件。
             </div>
             <ul v-else class="constraint-list">
               <li
-                v-for="(c, idx) in analysis.constraints || []"
+                v-for="(c, idx) in displayConstraints"
                 :key="idx"
                 class="constraint-list__item"
               >
@@ -197,24 +235,6 @@
               </span>
             </div>
 
-            <el-card
-              v-if="appliedTemplate"
-              class="template-ref-card"
-              shadow="never"
-            >
-              <template #header>
-                <div class="card-header">
-                  <span>已选模板参考：{{ appliedTemplate.name || '未命名模板' }}</span>
-                </div>
-              </template>
-              <el-input
-                type="textarea"
-                :rows="8"
-                :model-value="appliedTemplate.json"
-                readonly
-                spellcheck="false"
-              />
-            </el-card>
           </template>
         </el-card>
       </el-col>
@@ -228,6 +248,14 @@ import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import http from '@/api/http';
 import MarkdownContent from '@/components/MarkdownContent.vue';
+import {
+  listSubjects,
+  listChapters,
+  listMyLeadSubjects,
+} from '@/api/problem-meta';
+
+const LS_LAST_SUBJECT = 'parse_last_subject_id';
+const LS_LAST_CHAPTER = 'parse_last_chapter_id';
 
 const router = useRouter();
 const currentUser = ref(null);
@@ -235,9 +263,31 @@ const problemText = ref('');
 const solutionLanguage = ref('');
 const loadingAnalyze = ref(false);
 const analysis = ref(null);
-const appliedTemplate = ref(null);
 
-const isStudent = computed(() => currentUser.value?.role === 'student');
+const allSubjects = ref([]);
+const allChapters = ref([]);
+const myLeadSubjectIds = ref([]);
+const loadingClassify = ref(false);
+const selectedSubjectId = ref(null);
+const selectedChapterId = ref(null);
+
+const subjectOptions = computed(() => {
+  const role = currentUser.value?.role;
+  if (role === 'course_lead' && myLeadSubjectIds.value.length > 0) {
+    const allow = new Set(myLeadSubjectIds.value.map(Number));
+    return allSubjects.value.filter((s) => allow.has(Number(s.id)));
+  }
+  return allSubjects.value;
+});
+
+const chapterOptions = computed(() => {
+  if (!selectedSubjectId.value) return [];
+  const sid = Number(selectedSubjectId.value);
+  return allChapters.value.filter((c) => Number(c.subject_id) === sid);
+});
+
+// 新架构已删除 student 角色
+const isStudent = computed(() => false);
 
 const confidenceTagType = computed(() => {
   const c = analysis.value?.confidence;
@@ -268,6 +318,24 @@ const unifiedInputLines = computed(() => {
   return vars.length ? [{ line: 1, variables: vars }] : [];
 });
 
+const displayConstraints = computed(() => {
+  if (!analysis.value) return [];
+  const direct = analysis.value.constraints || [];
+  if (Array.isArray(direct) && direct.length > 0) {
+    return direct.map((c) => (typeof c === 'string' ? c : JSON.stringify(c)));
+  }
+  const expr =
+    analysis.value.expressionConstraints ||
+    analysis.value.inputFormat?.expressionConstraints ||
+    [];
+  if (!Array.isArray(expr)) return [];
+  return expr.map((c) => {
+    if (typeof c === 'string') return c;
+    if (c && typeof c === 'object') return c.description || c.expression || JSON.stringify(c);
+    return String(c);
+  });
+});
+
 const formattedJson = computed(() => {
   if (!analysis.value) return '';
   const rule = analysis.value.rule || {
@@ -293,6 +361,15 @@ const formattedJson = computed(() => {
   return JSON.stringify(rule, null, 2);
 });
 
+function onSubjectChange() {
+  // 切换学科后，若当前选中的章节不属于新学科，则清空章节
+  if (!selectedChapterId.value) return;
+  const cur = allChapters.value.find((c) => c.id === selectedChapterId.value);
+  if (!cur || Number(cur.subject_id) !== Number(selectedSubjectId.value)) {
+    selectedChapterId.value = null;
+  }
+}
+
 async function analyzeProblem() {
   if (!problemText.value.trim()) {
     ElMessage.warning('请输入问题描述');
@@ -304,11 +381,28 @@ async function analyzeProblem() {
     const resp = await http.post('/api/analyze', {
       problem_text: problemText.value,
       solution_language: solutionLanguage.value,
+      subject_id: selectedSubjectId.value || null,
+      chapter_id: selectedChapterId.value || null,
     });
     if (resp.data && resp.data.success) {
       analysis.value = resp.data.data;
+      // 记住本次选择，下次进入默认回填
+      try {
+        if (selectedSubjectId.value) {
+          localStorage.setItem(LS_LAST_SUBJECT, String(selectedSubjectId.value));
+        } else {
+          localStorage.removeItem(LS_LAST_SUBJECT);
+        }
+        if (selectedChapterId.value) {
+          localStorage.setItem(LS_LAST_CHAPTER, String(selectedChapterId.value));
+        } else {
+          localStorage.removeItem(LS_LAST_CHAPTER);
+        }
+      } catch (_) { /* noop */ }
       if (analysis.value?.preview) {
-        ElMessage.success('解析成功（学生预览模式，不会保存到题库）');
+        ElMessage.success('解析成功（预览模式，未保存到题库）');
+      } else if (!selectedSubjectId.value) {
+        ElMessage.success('解析成功，已保存为草稿；请在详情页补选学科后再发布');
       } else {
         ElMessage.success('解析成功，已保存为草稿');
       }
@@ -317,7 +411,8 @@ async function analyzeProblem() {
     }
   } catch (err) {
     console.error(err);
-    ElMessage.error('网络错误或后端异常');
+    const msg = err?.response?.data?.message || '网络错误或后端异常';
+    ElMessage.error(msg);
   } finally {
     loadingAnalyze.value = false;
   }
@@ -348,20 +443,79 @@ function loadUser() {
   }
 }
 
-onMounted(() => {
-  loadUser();
-  // 若从模板详情页“应用到新题目”跳转，则读取一次模板 JSON 作为参考
+async function loadClassifyOptions() {
+  loadingClassify.value = true;
   try {
-    const tplStr = localStorage.getItem('parse_template_rule_template');
-    if (tplStr) {
-      const parsed = JSON.parse(tplStr);
-      appliedTemplate.value = parsed;
-      localStorage.removeItem('parse_template_rule_template');
+    const tasks = [
+      listSubjects({ active_only: true }).catch(() => ({ data: { success: false } })),
+      listChapters({ active_only: true }).catch(() => ({ data: { success: false } })),
+    ];
+    const role = currentUser.value?.role;
+    if (role && role !== 'teacher') {
+      tasks.push(
+        listMyLeadSubjects().catch(() => ({ data: { success: false } }))
+      );
     }
-  } catch (e) {
-    console.error(e);
-    appliedTemplate.value = null;
+    const [subjectsResp, chaptersResp, leadsResp] = await Promise.all(tasks);
+    if (subjectsResp?.data?.success) {
+      allSubjects.value = subjectsResp.data.data || [];
+    }
+    if (chaptersResp?.data?.success) {
+      allChapters.value = chaptersResp.data.data || [];
+    }
+    if (leadsResp?.data?.success) {
+      myLeadSubjectIds.value = (leadsResp.data.data?.subject_ids || []).map(Number);
+    }
+
+    preselectClassification();
+  } finally {
+    loadingClassify.value = false;
   }
+}
+
+function preselectClassification() {
+  const role = currentUser.value?.role;
+
+  // 1) 优先尝试从 localStorage 恢复上次选择
+  let preferredSubject = null;
+  let preferredChapter = null;
+  try {
+    const sRaw = localStorage.getItem(LS_LAST_SUBJECT);
+    const cRaw = localStorage.getItem(LS_LAST_CHAPTER);
+    preferredSubject = sRaw ? Number(sRaw) : null;
+    preferredChapter = cRaw ? Number(cRaw) : null;
+  } catch (_) { /* noop */ }
+
+  const candidateIds = new Set(subjectOptions.value.map((s) => Number(s.id)));
+
+  // 上次选择仍然合法 → 直接回填
+  if (preferredSubject && candidateIds.has(preferredSubject)) {
+    selectedSubjectId.value = preferredSubject;
+    if (preferredChapter) {
+      const chap = allChapters.value.find((c) => Number(c.id) === preferredChapter);
+      if (chap && Number(chap.subject_id) === preferredSubject) {
+        selectedChapterId.value = preferredChapter;
+      }
+    }
+    return;
+  }
+
+  // 2) 无历史偏好时的角色推断
+  if (role === 'course_lead' && subjectOptions.value.length > 0) {
+    // 仅负责一个学科 → 自动选中；多个 → 选第一个作为缺省（老师可切）
+    selectedSubjectId.value = Number(subjectOptions.value[0].id);
+  }
+  // admin / teacher：不主动预选，避免把题目误归到错误学科
+}
+
+onMounted(async () => {
+  loadUser();
+  try {
+    localStorage.removeItem('parse_template_rule_template');
+  } catch (e) {
+    /* noop */
+  }
+  await loadClassifyOptions();
 });
 </script>
 
@@ -418,6 +572,11 @@ onMounted(() => {
   font-size: 13px;
 }
 
+.classify-hint {
+  margin-left: 10px;
+  display: inline-block;
+}
+
 .summary p {
   margin: 2px 0;
 }
@@ -466,10 +625,6 @@ onMounted(() => {
 .actions {
   margin-top: 12px;
   text-align: right;
-}
-
-.template-ref-card {
-  margin-top: 16px;
 }
 
 .section-title {
