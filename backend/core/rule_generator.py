@@ -9,6 +9,7 @@
 import json
 import os
 import re
+import warnings
 from typing import Any, Dict, List, Optional, Set
 
 from db.rule_db import _as_dict
@@ -22,6 +23,17 @@ from .parsing.preprocessor import (
 _DEFAULT_INT_RANGE = {"min": -1000000000, "max": 1000000000}
 # 作为数组长度 / 矩阵行列依赖的整数变量：保守上限，避免下游生成 1e9 长度数组导致 OOM
 _DIMENSION_INT_RANGE = {"min": 1, "max": 100000}
+_REQUIRED_EMPTY_KEYS = {"variables", "format", "strategies", "totalCount"}
+
+
+def _default_required_value(key: str) -> Any:
+    if key in {"variables", "strategies"}:
+        return []
+    if key == "format":
+        return ""
+    if key == "totalCount":
+        return 0
+    return None
 
 
 def _infer_dimension_var_names_from_raw(raw_vars: List[Dict[str, Any]]) -> Set[str]:
@@ -303,7 +315,7 @@ class RuleGenerator:
         - "list[float]" → "array" (elementType: "float")
         - "list[list[int]]" → "array2d" (elementType: "integer")
         """
-        var_type = var.get('type', 'int')
+        var_type = str(var.get('type', 'int') or 'int')
         var_name = var.get('name', 'var')
         
         standard_var = {
@@ -311,7 +323,7 @@ class RuleGenerator:
         }
         
         # 类型转换
-        if var_type == 'int':
+        if var_type in ('int', 'integer'):
             standard_var['type'] = 'integer'
             # 范围转换
             range_val = var.get('range')
@@ -374,12 +386,12 @@ class RuleGenerator:
             if 'customChars' in var:
                 standard_var['customChars'] = var['customChars']
         
-        elif var_type.startswith('list['):
+        elif var_type.startswith('list[') or var_type in {'array', 'array2d'}:
             # 数组类型
-            if 'list[list[' in var_type:
+            if 'list[list[' in var_type or var_type == 'array2d':
                 # 二维数组
                 standard_var['type'] = 'array2d'
-                element_type = 'integer'  # 默认
+                element_type = var.get('elementType') or var.get('element_type') or 'integer'
                 if 'int' in var_type:
                     element_type = 'integer'
                 elif 'float' in var_type:
@@ -388,8 +400,8 @@ class RuleGenerator:
                 standard_var['elementType'] = element_type
                 
                 # 行数和列数
-                rows = var.get('length') or var.get('depends_on') or 'n'
-                cols = var.get('sub_length') or 'm'
+                rows = var.get('rows') or var.get('length') or var.get('depends_on') or 'n'
+                cols = var.get('cols') or var.get('sub_length') or 'm'
                 standard_var['rows'] = str(rows)
                 standard_var['cols'] = str(cols)
                 
@@ -411,7 +423,7 @@ class RuleGenerator:
             else:
                 # 一维数组
                 standard_var['type'] = 'array'
-                element_type = 'integer'  # 默认
+                element_type = var.get('elementType') or var.get('element_type') or 'integer'
                 if 'int' in var_type:
                     element_type = 'integer'
                 elif 'float' in var_type:
@@ -450,7 +462,10 @@ class RuleGenerator:
                     if "customChars" in var:
                         standard_var["customChars"] = var["customChars"]
         else:
-            # 未知类型，默认为 integer
+            warnings.warn(
+                f"convert_variable: 未知类型 '{var_type}'，变量 '{var_name}' 降级为 integer",
+                stacklevel=2,
+            )
             standard_var['type'] = 'integer'
             standard_var['range'] = dict(_DEFAULT_INT_RANGE)
         
@@ -555,19 +570,26 @@ class RuleGenerator:
         
         return None
 
-    def clean_rule(self, data: Any) -> Any:
+    def clean_rule(self, data: Any, _parent_key: Optional[str] = None) -> Any:
         """
         递归移除字典/列表中的 None、空字符串、空列表、空字典。
+        下游必填字段即使为空也保留，避免 clean_rule 单独调用时破坏标准结构。
         """
         if isinstance(data, dict):
             new_dict = {}
             for k, v in data.items():
+                if k in _REQUIRED_EMPTY_KEYS:
+                    if v is None:
+                        new_dict[k] = _default_required_value(k)
+                    else:
+                        new_dict[k] = self.clean_rule(v, k)
+                    continue
                 if v is None or v == "" or v == [] or v == {}:
                     continue
-                new_dict[k] = self.clean_rule(v)
+                new_dict[k] = self.clean_rule(v, k)
             return new_dict
         elif isinstance(data, list):
-            new_list = [self.clean_rule(v) for v in data if v not in (None, "", [], {})]
+            new_list = [self.clean_rule(v, _parent_key) for v in data if v not in (None, "", [], {})]
             return new_list
         else:
             return data

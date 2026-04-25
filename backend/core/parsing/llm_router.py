@@ -302,7 +302,7 @@ def execute_llm_strategy(problem_text: str, draft_rule: Dict[str, Any], confiden
         return draft_rule, "llm_disabled"
     if _is_structure_complete_for_bypass(draft_rule):
         return draft_rule, "bypass_llm_structured"
-    bypass_thr = float(cfg.get("parse_bypass_confidence", 0.8))
+    bypass_thr = float(cfg.get("parse_bypass_confidence", 0.76))
     if confidence >= bypass_thr:
         return draft_rule, "bypass_llm"
 

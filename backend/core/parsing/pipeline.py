@@ -408,8 +408,13 @@ def parse_problem(
                 rule = routed_rule
                 confidence = new_conf
                 rule["confidence"] = confidence
+                expression_constraints = rule.get("expressionConstraints") or expression_constraints
 
     timings["total_ms"] = (time.perf_counter() - t_parse0) * 1000
+    hybrid_meta["llm_strategy"] = llm_strategy
+    hybrid_meta["llm_called"] = llm_strategy.startswith(
+        ("llm_repaired", "llm_generated", "llm_repair_failed", "llm_generate_failed")
+    )
     hybrid_meta["stage_timings_ms"] = {k: round(v, 2) for k, v in timings.items()}
     rule["hybrid_meta"] = hybrid_meta # build_parsing_steps 需读取 hybrid_meta
 

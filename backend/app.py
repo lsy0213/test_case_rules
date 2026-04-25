@@ -23,7 +23,6 @@ from core.parsing.pipeline import parse_problem
 from core.rule_generator import RuleGenerator
 from core.rule_schema import get_canonical_template, validate_rule_against_schema
 from core.llm_validator import validate_with_llm
-from core.parsing.llm_router import maybe_enrich_rule_with_llm
 
 # 导入数据库模块
 from db.user_db import user_db
@@ -296,13 +295,29 @@ def log_parsing(
 
 
 def _llm_calls_from_parse_meta(meta: Any) -> int:
-    """maybe_enrich_rule_with_llm 等返回的 meta dict 中取 llm_calls。"""
+    """从解析摘要 meta dict 中取 llm_calls。"""
     if isinstance(meta, dict):
         try:
             return int(meta.get("llm_calls") or 0)
         except (TypeError, ValueError):
             return 0
     return 0
+
+
+def _llm_parse_info_from_nlp(nlp_result: Any) -> Dict[str, Any]:
+    """把 parse_problem 内部 LLM 路由结果转换为接口/日志使用的摘要。"""
+    result = nlp_result if isinstance(nlp_result, dict) else {}
+    meta = result.get("hybrid_meta") if isinstance(result.get("hybrid_meta"), dict) else {}
+    strategy = str(meta.get("llm_strategy") or "handled_in_parse_problem")
+    called = bool(meta.get("llm_called"))
+    return {
+        "called": called,
+        "reason": strategy,
+        "confidence_before": result.get("confidence"),
+        "error": meta.get("llm_router_error"),
+        "used_path": "parse_problem.execute_llm_strategy",
+        "llm_calls": 1 if called else 0,
+    }
 
 
 def get_config_effective(key: str) -> Any:
@@ -1426,10 +1441,8 @@ def analyze_problem():
 
         # 统一转换为标准规则格式（下游格式无顶层 description；inputFormat.description 已在 RuleGenerator 中设为「输入格式」段落）
         standard_rule = rule_generator.convert_to_standard_format(nlp_result)
-        # variables 为空或 NLP 置信度低时，调用本地 LLM 补全 inputFormat（见 config LLM_CONFIG parse_*）
-        standard_rule, llm_parse_info = maybe_enrich_rule_with_llm(
-            problem_text, standard_rule, nlp_result
-        )
+        # LLM 解析只在 parse_problem 内部执行一次，避免转换标准格式后重复调用本地模型。
+        llm_parse_info = _llm_parse_info_from_nlp(nlp_result)
         title = nlp_result.get('title') or ''
         full_desc = nlp_result.get('description') or problem_text
         # 下游格式无 title 字段，不写入 rule_json，仅用于 problems 表与接口返回
@@ -1438,7 +1451,7 @@ def analyze_problem():
         variables = input_format.get('variables', []) or []
 
         # 可选：大模型 / 外部解析服务辅助通道
-        llm_calls = 1 if llm_parse_info.get("called") else 0
+        llm_calls = _llm_calls_from_parse_meta(llm_parse_info)
         try:
             parser_service_url = get_config_effective('parser_service_url') or ''
             if parser_service_url:
@@ -2728,9 +2741,7 @@ def analyze_problem_batch():
                     save_dir=str(PATHS["rules_dir"]),
                 )
                 standard_rule = rule_generator.convert_to_standard_format(nlp_result)
-                standard_rule, _llm_parse_info = maybe_enrich_rule_with_llm(
-                    desc_clean, standard_rule, nlp_result
-                )
+                _llm_parse_info = _llm_parse_info_from_nlp(nlp_result)
                 # 批量导入中 language / solutionLanguage 统一落到规则 JSON 的 solutionLanguage
                 if solution_language:
                     standard_rule['solutionLanguage'] = solution_language
@@ -2949,9 +2960,7 @@ def analyze_problem_batch_stream():
                     save_dir=str(PATHS['rules_dir']),
                 )
                 standard_rule = rule_generator.convert_to_standard_format(nlp_result)
-                standard_rule, _llm_parse_info = maybe_enrich_rule_with_llm(
-                    desc_clean, standard_rule, nlp_result
-                )
+                _llm_parse_info = _llm_parse_info_from_nlp(nlp_result)
                 # 批量导入中 language / solutionLanguage 统一落到规则 JSON 的 solutionLanguage
                 if solution_language:
                     standard_rule['solutionLanguage'] = solution_language

@@ -46,9 +46,9 @@ def get_config() -> Dict[str, Any]:
     except (TypeError, ValueError):
         parse_to = 180
     try:
-        bypass_conf = float(base.get("parse_bypass_confidence", 0.8))
+        bypass_conf = float(base.get("parse_bypass_confidence", 0.76))
     except (TypeError, ValueError):
-        bypass_conf = 0.8
+        bypass_conf = 0.76
     try:
         repair_np = int(base.get("parse_repair_num_predict", 512))
     except (TypeError, ValueError):
