@@ -1,0 +1,8 @@
+{
+  "dependencies": {
+    "monaco-editor-vue3": "^1.0.5"
+  },
+  "devDependencies": {
+    "monaco-editor": "^0.28.1"
+  }
+}
