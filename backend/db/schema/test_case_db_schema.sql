@@ -260,7 +260,7 @@ CREATE TABLE `rule_validations` (
   `id` int NOT NULL AUTO_INCREMENT COMMENT '规则校验记录主键ID',
   `problem_id` int NOT NULL COMMENT '被校验的题目ID',
   `rule_version_id` int DEFAULT NULL COMMENT '被校验的规则版本ID',
-  `validation_type` enum('completeness','consistency','conflict','similarity','llm') NOT NULL COMMENT '校验类型',
+  `validation_type` enum('completeness','conflict','similarity','llm') NOT NULL COMMENT '校验类型',
   `validator_name` varchar(100) DEFAULT NULL COMMENT '校验器名称',
   `status` enum('passed','failed','warning') NOT NULL COMMENT '校验结果状态',
   `score` decimal(5,2) DEFAULT 0.00 COMMENT '本次校验得分',

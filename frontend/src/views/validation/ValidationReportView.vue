@@ -236,7 +236,6 @@ const similarProblems = ref([]);
 
 const validationTypeLabels = {
   completeness: '完整性',
-  consistency: '一致性',
   conflict: '冲突',
   similarity: '相似度',
   llm: '大模型辅助',
@@ -627,12 +626,6 @@ onMounted(() => {
     background: rgba(224, 246, 236, 0.7);
     border: 1px solid rgba(123, 203, 192, 0.55);
     .vr-vtype__dot { background: #2ab890; box-shadow: 0 0 0 3px rgba(42, 184, 144, 0.2); }
-  }
-  &--consistency {
-    color: #2a548a;
-    background: rgba(231, 241, 253, 0.7);
-    border: 1px solid rgba(168, 199, 241, 0.55);
-    .vr-vtype__dot { background: #78aaf2; box-shadow: 0 0 0 3px rgba(120, 170, 242, 0.22); }
   }
   &--conflict {
     color: #a0522d;

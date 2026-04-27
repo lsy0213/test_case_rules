@@ -64,7 +64,7 @@ CANONICAL_RULE_TEMPLATE_WITH_EXAMPLE = {
 # JSON Schema（用于保存/导出前校验）
 # ---------------------------------------------------------------------------
 RULE_JSON_SCHEMA = {
-    "$schema": "http://json-schema.org/draft-07/schema#",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "required": ["problemId", "solutionLanguage", "inputFormat", "testCaseRules"],
     "properties": {

@@ -80,7 +80,7 @@ npm run dev
 后端 API：`http://localhost:5000/api/...`（通过 Vite 代理转发）  
 探活：`GET http://localhost:5000/api/health`（无需登录，返回 `status: ok`）
 
-**解析较慢时排查**：`/api/analyze` 返回的 `data.parse_timings_ms` 会列出各阶段耗时（毫秒）。若 **`llm_strategy_ms` 占绝大部分**，说明卡在「解析路由」里的 Ollama 调用（置信度低于 `parse_bypass_confidence` 时会 repair/generate）。处理方式：① 将 `LLM_CONFIG` 里 **`parse_bypass_confidence`** 略调高（如 `0.78`～`0.82`）以更多跳过 LLM；② 调低 **`parse_repair_num_predict` / `parse_generate_num_predict`** 缩短单次生成；③ 开发阶段设 **`LLM_PARSE_ENABLED=false`** 完全关闭解析路由里的 LLM。其它项：首次加载 M3E/spaCy/jieba；可设 `DISABLE_M3E=1` 对比。M3E 模型建议放在 `backend/models/m3e-base`。
+**解析较慢时排查**：`/api/analyze` 返回的 `data.parse_timings_ms` 会列出各阶段耗时（毫秒）。若 **`llm_strategy_ms` 占绝大部分**，说明卡在「解析路由」里的 Ollama 调用（置信度低于 `parse_bypass_confidence` 时会基于草稿 repair/supplement，不做全量生成）。处理方式：① 将 `LLM_CONFIG` 里 **`parse_bypass_confidence`** 略调高（如 `0.78`～`0.82`）以更多跳过 LLM；② 调低 **`parse_repair_num_predict`** 缩短单次补全；③ 开发阶段设 **`LLM_PARSE_ENABLED=false`** 完全关闭解析路由里的 LLM。其它项：首次加载 M3E/spaCy/jieba；可设 `DISABLE_M3E=1` 对比。M3E 模型建议放在 `backend/models/m3e-base`。
 
 **当前能力概览**：题目解析（jieba + 并行槽位/句法分支 + M3E + LLM 路由）、规则 JSON 与用例生成、题库与草稿、规则模板与校验记录 API、仪表盘统计；需配置 MySQL 与（可选）本地 LLM / M3E 模型。
 

@@ -30,7 +30,7 @@ except ImportError:
 
 
 def get_config() -> Dict[str, Any]:
-    """从 config 读取 LLM 配置。模型固定使用 qwen3.5:0.8b。"""
+    """从 config 和环境变量读取 LLM 配置。"""
     try:
         from ..config.settings import LLM_CONFIG
         base = dict(LLM_CONFIG)
@@ -53,15 +53,13 @@ def get_config() -> Dict[str, Any]:
         repair_np = int(base.get("parse_repair_num_predict", 512))
     except (TypeError, ValueError):
         repair_np = 512
-    try:
-        gen_np = int(base.get("parse_generate_num_predict", 512))
-    except (TypeError, ValueError):
-        gen_np = 512
     return {
         "base_url": os.environ.get("LLM_BASE_URL", base.get("base_url", "http://127.0.0.1:11434")),
-        # 解析补全场景固定模型，避免环境变量误覆盖到不可用模型。
-        "model": "qwen3.5:0.8b",
+        "model": os.environ.get("LLM_MODEL", base.get("model", "qwen2.5:1.5b")),
         "timeout_seconds": int(os.environ.get("LLM_TIMEOUT", base.get("timeout_seconds", 60))),
+        "validation_timeout_seconds": int(
+            os.environ.get("LLM_VALIDATION_TIMEOUT", base.get("validation_timeout_seconds", 20))
+        ),
         "enabled": os.environ.get("LLM_VALIDATION_ENABLED", str(base.get("enabled", True))).lower() in ("1", "true", "yes"),
         "parse_enabled": os.environ.get("LLM_PARSE_ENABLED", str(parse_def)).lower() in ("1", "true", "yes"),
         "parse_confidence_threshold": float(
@@ -76,42 +74,112 @@ def get_config() -> Dict[str, Any]:
         "parse_repair_num_predict": int(
             os.environ.get("LLM_PARSE_REPAIR_NUM_PREDICT", str(repair_np))
         ),
-        "parse_generate_num_predict": int(
-            os.environ.get("LLM_PARSE_GENERATE_NUM_PREDICT", str(gen_np))
-        ),
     }
 
 
 def build_prompt(problem_description: str, rule_json: Dict[str, Any]) -> str:
     """构建发给大模型的提示：题目描述 + 规则摘要，要求模型做一致性/遗漏/格式检查。"""
-    # 规则摘要：只取关键字段，避免 token 过长
+    desc = (problem_description or "").strip()
+    if len(desc) > 500:
+        desc = desc[:500] + "\n...(题目描述已截断)"
     inp = _as_dict(rule_json.get("inputFormat"))
-    summary: Dict[str, Any] = {
-        "problemId": rule_json.get("problemId"),
-        "inputFormat": {
-            "type": inp.get("type"),
-            "variables": inp.get("variables", []),
-            "format": inp.get("format"),
-            "expressionConstraints": inp.get("expressionConstraints", []),
+    variables = inp.get("variables", [])
+    if not isinstance(variables, list):
+        variables = []
+    compact_vars = []
+    for v in variables[:12]:
+        if not isinstance(v, dict):
+            continue
+        compact_vars.append(
+            {
+                "name": v.get("name"),
+                "type": v.get("type"),
+                "range": v.get("range") or v.get("elementRange"),
+                "length": v.get("length") or v.get("rows"),
+            }
+        )
+    rule_str = json.dumps(
+        {
+            "variables": compact_vars,
+            "format": inp.get("format", ""),
+            "expressionConstraints": inp.get("expressionConstraints", [])[:5]
+            if isinstance(inp.get("expressionConstraints"), list)
+            else [],
         },
-        "testCaseRules": rule_json.get("testCaseRules"),
-    }
-    rule_str = json.dumps(summary, ensure_ascii=False, indent=2)
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
-    return f"""你是一个测试用例规则校验助手。请根据下面的「题目描述」和「规则 JSON」做辅助校验，并给出简短结论与建议。
+    return f"""检查测试用例规则是否明显有问题。请只用中文回答 3 行，每行不超过 35 字。
 
-【题目描述】
-{problem_description}
+题面片段：
+{desc}
 
-【规则 JSON（摘要）】
+规则摘要：
 {rule_str}
 
-请按以下格式回答（用中文，简洁）：
-1. 一致性：规则中的变量、范围、约束是否与题目描述一致？若有遗漏或矛盾请指出。
-2. 格式与合理性：输入格式、表达式约束是否合理、是否可能无法生成有效数据？
-3. 建议：列出 1～3 条具体修改建议（若无问题可写“无明显问题”）。
+按格式输出：
+1. 匹配情况：...
+2. 格式合理性：...
+3. 建议：..."""
 
-直接输出上述三点内容，不要输出多余前缀或代码块标记。"""
+
+def _ssl_context_for_url(url: str):
+    ctx = ssl.create_default_context()
+    if url.startswith("https"):
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _ollama_chat_http(
+    base_url: str,
+    model: str,
+    prompt: str,
+    timeout_seconds: int,
+    *,
+    with_options: bool = False,
+    num_predict: Optional[int] = None,
+    format_json: bool = False,
+    temperature: Optional[float] = None,
+) -> Tuple[bool, str, str]:
+    """调用 Ollama /api/chat，返回 (是否成功, 文本或错误, 路径标签)。"""
+    if urllib is None:
+        return False, "当前 Python 环境缺少 urllib，无法调用 Ollama。", "http_chat_plain"
+    path_name = "http_chat_options" if with_options else "http_chat_plain"
+    try:
+        url = f"{base_url.rstrip('/')}/api/chat"
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+        }
+        options: Dict[str, Any] = {}
+        if with_options and num_predict is not None:
+            options["num_predict"] = int(num_predict)
+        if with_options and temperature is not None:
+            options["temperature"] = float(temperature)
+        if options:
+            payload["options"] = options
+        if format_json:
+            payload["format"] = "json"
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=timeout_seconds, context=_ssl_context_for_url(base_url)) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = (data.get("message", {}).get("content") or "").strip()
+        return True, text, path_name
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = e.read().decode("utf-8")
+        except Exception:
+            err_body = str(e)
+        return False, f"HTTP {e.code}: {err_body}", path_name
+    except urllib.error.URLError as e:
+        return False, f"连接失败: {e.reason}", path_name
+    except Exception as e:
+        return False, str(e), path_name
 
 
 def _call_ollama_internal(
@@ -129,53 +197,30 @@ def _call_ollama_internal(
     返回 (成功与否, 模型回复文本)。
     num_predict: 最大生成 token 数（长 JSON 补全时可设 4096）。
     """
-    def _http_chat_call(with_options: bool = True) -> Tuple[bool, str, str]:
-        """直接走 /api/chat，兼容部分模型在 SDK/chat 参数组合下返回空文本的情况。"""
-        path_name = "http_chat_options" if with_options else "http_chat_plain"
-        try:
-            url = f"{base_url.rstrip('/')}/api/chat"
-            payload: Dict[str, Any] = {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "stream": False,
-            }
-            options: Dict[str, Any] = {}
-            if with_options and num_predict is not None:
-                options["num_predict"] = int(num_predict)
-            if with_options and temperature is not None:
-                options["temperature"] = float(temperature)
-            if options:
-                payload["options"] = options
-            if format_json:
-                payload["format"] = "json"
-            body = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(url, data=body, method="POST")
-            req.add_header("Content-Type", "application/json")
-            ctx = ssl.create_default_context()
-            if base_url.startswith("https"):
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-            with urllib.request.urlopen(req, timeout=timeout_seconds, context=ctx) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                text = (data.get("message", {}).get("content") or "").strip()
-                return True, text, path_name
-        except urllib.error.HTTPError as e:
-            try:
-                err_body = e.read().decode("utf-8")
-            except Exception:
-                err_body = str(e)
-            return False, f"HTTP {e.code}: {err_body}", path_name
-        except urllib.error.URLError as e:
-            return False, f"连接失败: {e.reason}", path_name
-        except Exception as e:
-            return False, str(e), path_name
-
     # 首选与 test.py 一致的 /api/chat 调用（不带 options/format），稳定性最高
-    ok0, text0, path0 = _http_chat_call(with_options=False)
+    ok0, text0, path0 = _ollama_chat_http(
+        base_url,
+        model,
+        prompt,
+        timeout_seconds,
+        with_options=False,
+        num_predict=num_predict,
+        format_json=format_json,
+        temperature=temperature,
+    )
     if ok0 and text0:
         return True, text0, path0
     # 次选：带 options 的 /api/chat
-    ok1, text1, path1 = _http_chat_call(with_options=True)
+    ok1, text1, path1 = _ollama_chat_http(
+        base_url,
+        model,
+        prompt,
+        timeout_seconds,
+        with_options=True,
+        num_predict=num_predict,
+        format_json=format_json,
+        temperature=temperature,
+    )
     if ok1 and text1:
         return True, text1, path1
     # 最后再尝试 SDK
@@ -217,11 +262,7 @@ def _call_ollama_internal(
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=body, method="POST")
         req.add_header("Content-Type", "application/json")
-        ctx = ssl.create_default_context()
-        if base_url.startswith("https"):
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-        with urllib.request.urlopen(req, timeout=timeout_seconds, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_seconds, context=_ssl_context_for_url(base_url)) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             text = (data.get("response") or "").strip()
             return True, text, "http_generate"
@@ -235,28 +276,6 @@ def _call_ollama_internal(
         return False, f"连接失败: {e.reason}", "http_generate"
     except Exception as e:
         return False, str(e), "http_generate"
-
-
-def call_ollama_with_meta(
-    base_url: str,
-    model: str,
-    prompt: str,
-    timeout_seconds: int,
-    *,
-    num_predict: Optional[int] = None,
-    format_json: bool = False,
-    temperature: Optional[float] = None,
-) -> Tuple[bool, str, str]:
-    return _call_ollama_internal(
-        base_url,
-        model,
-        prompt,
-        timeout_seconds,
-        num_predict=num_predict,
-        format_json=format_json,
-        temperature=temperature,
-    )
-
 
 def call_ollama(
     base_url: str,
@@ -280,6 +299,25 @@ def call_ollama(
     return ok, text
 
 
+def call_ollama_chat_once(
+    base_url: str,
+    model: str,
+    prompt: str,
+    timeout_seconds: int,
+) -> Tuple[bool, str, str]:
+    """大模型校验用的单次 Ollama chat 调用，避免多路径重试导致页面长时间等待。"""
+    ok, text, path_name = _ollama_chat_http(
+        base_url,
+        model,
+        prompt,
+        timeout_seconds,
+        with_options=False,
+    )
+    if ok and not text:
+        return False, "模型返回空内容，请确认模型可正常响应。", path_name
+    return ok, text, path_name
+
+
 def call_openai_compatible(
     base_url: str,
     model: str,
@@ -300,12 +338,8 @@ def call_openai_compatible(
     }).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST")
     req.add_header("Content-Type", "application/json")
-    ctx = ssl.create_default_context()
-    if base_url.startswith("https"):
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
     try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_seconds, context=_ssl_context_for_url(base_url)) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             choices = data.get("choices") or []
             if not choices:
@@ -370,22 +404,23 @@ def validate_with_llm(
 
     base_url = base_url or cfg["base_url"]
     model = model or cfg["model"]
-    timeout_seconds = timeout_seconds or cfg["timeout_seconds"]
+    timeout_seconds = timeout_seconds or cfg.get("validation_timeout_seconds") or cfg["timeout_seconds"]
 
     prompt = build_prompt(problem_description, rule_json)
     api_style = infer_api_style(base_url)
     if api_style == "ollama":
-        ok, text = call_ollama(base_url, model, prompt, timeout_seconds)
+        ok, text, used_path = call_ollama_chat_once(base_url, model, prompt, int(timeout_seconds))
     else:
         ok, text = call_openai_compatible(base_url, model, prompt, timeout_seconds)
+        used_path = "openai_chat"
 
     if not ok:
         return {
             "validation_type": "llm",
             "status": "failed",
             "score": 0.0,
-            "result_summary": f"调用本地大模型失败：{text}",
-            "result_details": {"error": text, "base_url": base_url, "model": model},
+            "result_summary": f"调用本地大模型失败：{text}（model={model}）",
+            "result_details": {"error": text, "base_url": base_url, "model": model, "used_path": used_path},
             "suggestions": ["请确认本地模型服务已启动（如 Ollama）、base_url 与 model 配置正确，且网络可达。"],
         }
 
@@ -419,7 +454,7 @@ def validate_with_llm(
         "status": status,
         "score": round(score, 2),
         "result_summary": summary[:500],
-        "result_details": {"raw_response": text, "model": model, "base_url": base_url},
+        "result_details": {"raw_response": text, "model": model, "base_url": base_url, "used_path": used_path},
         "suggestions": suggestions[:5],
     }
 

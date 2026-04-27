@@ -299,7 +299,6 @@ const pagination = ref({
 
 const typeMap = {
   completeness: '完整性',
-  consistency: '一致性',
   conflict: '冲突',
   similarity: '相似度',
   llm: '大模型辅助',
@@ -308,7 +307,6 @@ const statusMap = { passed: '通过', failed: '失败', warning: '警告' };
 
 const typeOptions = [
   { value: 'completeness', label: '完整性', color: '#2ab890', shadow: 'rgba(42, 184, 144, 0.2)' },
-  { value: 'consistency', label: '一致性', color: '#78aaf2', shadow: 'rgba(120, 170, 242, 0.22)' },
   { value: 'conflict', label: '冲突', color: '#d87867', shadow: 'rgba(216, 120, 103, 0.22)' },
   { value: 'similarity', label: '相似度', color: '#a8a4e6', shadow: 'rgba(168, 164, 230, 0.22)' },
   { value: 'llm', label: '大模型辅助', color: '#5a8ad4', shadow: 'rgba(90, 138, 212, 0.22)' },
@@ -665,12 +663,6 @@ onMounted(() => {
     background: rgba(224, 246, 236, 0.7);
     border: 1px solid rgba(123, 203, 192, 0.55);
     .val-vtype__dot { background: #2ab890; box-shadow: 0 0 0 3px rgba(42, 184, 144, 0.2); }
-  }
-  &--consistency {
-    color: #2a548a;
-    background: rgba(231, 241, 253, 0.7);
-    border: 1px solid rgba(168, 199, 241, 0.55);
-    .val-vtype__dot { background: #78aaf2; box-shadow: 0 0 0 3px rgba(120, 170, 242, 0.22); }
   }
   &--conflict {
     color: #a0522d;

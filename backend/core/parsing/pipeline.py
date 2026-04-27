@@ -128,10 +128,6 @@ def _cap_m3e_chars(s: str, max_chars: int = 8000) -> str:
     return s[:max_chars]
 
 
-# ---------------------------------------------------------------------------
-# M3E 写入 rule
-# ---------------------------------------------------------------------------
-
 
 # ---------------------------------------------------------------------------
 # 将 M3E 命中追加到约束列表
@@ -261,8 +257,7 @@ def build_parsing_steps(
         llm_desc = {
             "bypass_llm": "置信度高，跳过 LLM。",
             "bypass_llm_structured": "结构完整（变量/format/表达式约束齐全），跳过 LLM。",
-            "llm_repaired": "中等置信度，LLM 已修复草稿。",
-            "llm_generated": "低置信度，LLM 已全量生成。",
+            "llm_repaired": "置信度不足，LLM 已基于草稿修复/补全。",
             "llm_disabled": "LLM 未启用，返回规则解析结果。",
         }.get(llm_strategy, f"LLM策略: {llm_strategy}")
         steps.append(
@@ -413,7 +408,7 @@ def parse_problem(
     timings["total_ms"] = (time.perf_counter() - t_parse0) * 1000
     hybrid_meta["llm_strategy"] = llm_strategy
     hybrid_meta["llm_called"] = llm_strategy.startswith(
-        ("llm_repaired", "llm_generated", "llm_repair_failed", "llm_generate_failed")
+        ("llm_repaired", "llm_repair_failed")
     )
     hybrid_meta["stage_timings_ms"] = {k: round(v, 2) for k, v in timings.items()}
     rule["hybrid_meta"] = hybrid_meta # build_parsing_steps 需读取 hybrid_meta

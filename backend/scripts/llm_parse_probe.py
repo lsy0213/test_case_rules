@@ -108,7 +108,7 @@ def run_case(
 def main() -> int:
     cfg = get_config()
     parser = argparse.ArgumentParser(description="Probe prompt/call strategies for parse-enrichment LLM.")
-    parser.add_argument("--model", default=cfg.get("model", "qwen3.5:0.8b"))
+    parser.add_argument("--model", default=cfg.get("model", "qwen2.5:1.5b"))
     parser.add_argument("--base-url", default=cfg.get("base_url", "http://127.0.0.1:11434"))
     parser.add_argument("--timeout", type=int, default=int(cfg.get("parse_timeout_seconds", 180)))
     parser.add_argument("--text", default=SAMPLE_TEXT, help="Problem text to probe.")

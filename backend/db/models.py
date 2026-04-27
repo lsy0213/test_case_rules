@@ -222,7 +222,7 @@ class RuleValidation(Base):
     problem_id: int = Column(Integer, ForeignKey("problems.id"), nullable=False)
     rule_version_id: Optional[int] = Column(Integer, ForeignKey("rule_versions.id"))
     validation_type: str = Column(
-        Enum("completeness", "consistency", "conflict", "similarity", "llm"),
+        Enum("completeness", "conflict", "similarity", "llm"),
         nullable=False,
     )
     status: str = Column(

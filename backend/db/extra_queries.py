@@ -198,6 +198,10 @@ def list_validations(
                 pass
         if validation_type:
             stmt = stmt.where(RuleValidation.validation_type == validation_type)
+        else:
+            stmt = stmt.where(
+                RuleValidation.validation_type.in_(["completeness", "conflict", "similarity", "llm"])
+            )
         if status:
             stmt = stmt.where(RuleValidation.status == status)
         stmt = stmt.order_by(desc(RuleValidation.id)).limit(limit)

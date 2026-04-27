@@ -97,22 +97,22 @@ HYBRID_NLP_CONFIG = {
 LLM_CONFIG = {
     'enabled': True,
     'base_url': 'http://127.0.0.1:11434',  # Ollama 默认；Open WebUI / 其他兼容接口请改此处
-    'model': 'qwen3.5:0.8b',
+    'model': 'qwen2.5:1.5b',
     'timeout_seconds': 60,
+    'validation_timeout_seconds': 20,
 
     'parse_timeout_seconds': 180,
-    # 解析补全：仅在 NLP 解析后 variables 为空或 confidence 低于阈值时调用 LLM 生成 inputFormat
+    # 解析补全：仅在 NLP 解析后 variables 为空或 confidence 低于阈值时调用 LLM 修复/补全草稿
     'parse_enabled': True,
     'parse_confidence_threshold': 0.45,
     # parse_problem 内「LLM 解析路由」：置信度 >= 此值则跳过 Ollama（原硬编码 0.8）
     'parse_bypass_confidence': 0.76,
-    # repair / generate 的 num_predict，过大时本地模型一次可跑数十秒
+    # repair / supplement 的 num_predict，过大时本地模型一次可跑数十秒
     'parse_repair_num_predict': 1024,
-    'parse_generate_num_predict': 1536,
 }
-# 环境变量可覆盖：LLM_BASE_URL, LLM_MODEL, LLM_TIMEOUT, LLM_VALIDATION_ENABLED, LLM_API_STYLE(ollama|openai)
+# 环境变量可覆盖：LLM_BASE_URL, LLM_MODEL, LLM_TIMEOUT, LLM_VALIDATION_TIMEOUT, LLM_VALIDATION_ENABLED, LLM_API_STYLE(ollama|openai)
 # LLM_PARSE_ENABLED, LLM_PARSE_CONFIDENCE_THRESHOLD, LLM_PARSE_TIMEOUT
-# LLM_PARSE_BYPASS_CONFIDENCE, LLM_PARSE_REPAIR_NUM_PREDICT, LLM_PARSE_GENERATE_NUM_PREDICT
+# LLM_PARSE_BYPASS_CONFIDENCE, LLM_PARSE_REPAIR_NUM_PREDICT
 
 # 规则文件配置
 RULE_CONFIG = {

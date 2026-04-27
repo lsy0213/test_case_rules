@@ -16,6 +16,7 @@ import jwt
 import re
 
 from sqlalchemy import select, delete, func, update
+from sklearn.metrics.pairwise import cosine_similarity
 
 # 导入核心模块
 from core.captcha import create_captcha
@@ -677,40 +678,97 @@ def detect_rule_conflicts(rule: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def rule_structure_features(rule: Dict[str, Any]) -> set:
-    """提取规则的结构特征集合（顶层 key、变量名、类型等），用于简单相似度计算。"""
-    features = set()
+def rule_structure_features(rule: Dict[str, Any]) -> Dict[str, float]:
+    """提取规则结构特征向量，用于余弦相似度计算。"""
+    features: Dict[str, float] = {}
+
+    def add(name: str, value: float = 1.0):
+        features[name] = features.get(name, 0.0) + float(value)
+
+    def normalize_type(raw_type: Any) -> str:
+        t = str(raw_type or '').strip().lower()
+        if t in ('int', 'integer'):
+            return 'integer'
+        if t in ('double', 'number', 'float'):
+            return 'float'
+        if t in ('str', 'char', 'string'):
+            return 'string'
+        if t in ('array2d', 'matrix') or t.startswith('list[list['):
+            return 'array2d'
+        if t in ('array', 'list') or t.startswith('list['):
+            return 'array'
+        return t or 'unknown'
+
     if not rule:
         return features
-    for k in (rule or {}).keys():
-        features.add(f"key:{k}")
+
     inp = _as_dict(rule.get('inputFormat'))
-    for v in inp.get('variables') or []:
-        name = v.get('name') or v.get('id')
-        if name:
-            features.add(f"var:{name}")
-        t = v.get('type')
-        if t:
-            features.add(f"type:{t}")
-    tr = _as_dict(rule.get('testCaseRules'))
-    for k in tr.keys():
-        features.add(f"rule:{k}")
+    variables = inp.get('variables') or []
+    if isinstance(variables, list):
+        add('variable_total', len([v for v in variables if isinstance(v, dict)]))
+        for v in variables:
+            if not isinstance(v, dict):
+                continue
+            vtype = normalize_type(v.get('type'))
+            add(f'{vtype}_count')
+            if v.get('range'):
+                add('has_range')
+                add(f'range_type:{vtype}')
+            if v.get('elementRange'):
+                add('has_element_range')
+            if v.get('length') or v.get('depends_on'):
+                add('has_length_dependency')
+            if v.get('rows') or v.get('cols') or v.get('sub_length'):
+                add('has_matrix_shape_dependency')
+            if v.get('elementType'):
+                add(f'element_type:{normalize_type(v.get("elementType"))}')
+
+    fmt = str(inp.get('format') or '')
+    if fmt:
+        add('has_format')
+        add('format_line_count', fmt.count('\\n') + 1)
+        add('format_placeholder_count', len(re.findall(r'\{([a-zA-Z_]\w*)(?::[^}]*)?\}', fmt)))
+        if '\\n' in fmt:
+            add('format_multiline')
+
+    expr_constraints = inp.get('expressionConstraints') or []
+    if isinstance(expr_constraints, list):
+        add('expression_constraint_count', len(expr_constraints))
+        for ec in expr_constraints:
+            expression = ec.get('expression') if isinstance(ec, dict) else str(ec or '')
+            if any(fn in expression.upper() for fn in ('SUM(', 'AVG(', 'MAX(', 'MIN(', 'LEN(')):
+                add('has_aggregate_expression')
+
+    tcr = _as_dict(rule.get('testCaseRules'))
+    if tcr:
+        # 生成策略通常有默认值，低权重纳入，避免掩盖输入结构本身。
+        add('has_test_case_rules', 0.25)
+        strategies = tcr.get('strategies') or []
+        if isinstance(strategies, list):
+            for s in strategies:
+                if not isinstance(s, dict):
+                    continue
+                strategy = str(s.get('strategy') or 'unknown').strip().lower()
+                add(f'strategy:{strategy}', 0.25)
+
     return features
 
 
 def compute_rule_structure_similarity(rule_a: Dict[str, Any], rule_b: Dict[str, Any]) -> float:
     """
-    计算两条规则的结构相似度（Jaccard 相似度，基于特征集合），返回值 0~1。
+    计算两条规则的结构相似度（scikit-learn cosine_similarity，基于结构特征向量），返回值 0~1。
     """
-    fa = rule_structure_features(rule_a or {})
-    fb = rule_structure_features(rule_b or {})
-    if not fa and not fb:
+    va = rule_structure_features(rule_a or {})
+    vb = rule_structure_features(rule_b or {})
+    if not va and not vb:
         return 1.0
-    if not fa or not fb:
+    if not va or not vb:
         return 0.0
-    inter = len(fa & fb)
-    union = len(fa | fb)
-    return round(inter / union, 4) if union else 0.0
+    labels = sorted(set(va) | set(vb))
+    vector_a = [va.get(label, 0.0) for label in labels]
+    vector_b = [vb.get(label, 0.0) for label in labels]
+    score = float(cosine_similarity([vector_a], [vector_b])[0][0])
+    return round(max(0.0, min(1.0, score)), 4)
 
 
 def auto_tag_problem(problem_id: int, rule: Dict[str, Any], problem_text: str):
@@ -1385,7 +1443,7 @@ def analyze_problem():
         if not problem_text:
             return jsonify({'success': False, 'message': '请输入问题描述'})
 
-        # 可选的学科 / 章节归属（方案 C：解析时建议归类、发布前强制归类）
+        # 可选的学科 / 章节归属
         raw_subject_id = data.get('subject_id')
         raw_chapter_id = data.get('chapter_id')
         try:
@@ -1626,10 +1684,6 @@ def analyze_problem():
         print(f"分析异常: {traceback.format_exc()}")
         return jsonify({'success': False, 'message': f'分析失败: {str(e)}'})
 
-
-# 注：本系统只生成「测试用例规则」JSON，不生成具体测试用例数据，
-# 也不执行测试。原 /api/generate、/api/execute 等接口已彻底删除，
-# 下游测试数据生成模块请通过 /api/rules/<problemId> 拉取规则后自行处理。
 
 
 @app.route('/api/rule-template', methods=['GET'])
@@ -2213,122 +2267,6 @@ def validate_problem_conflict(problem_id: int):
         print(f"规则冲突检测异常: {traceback.format_exc()}")
         return jsonify({'success': False, 'message': f'规则冲突检测失败: {str(e)}'}), 500
 
-
-@app.route('/api/problems/<int:problem_id>/validate-consistency', methods=['POST'])
-@require_token
-def validate_problem_consistency(problem_id: int):
-    """
-    对指定题目的规则做一次“一致性校验”，检查规则与题目原文的一致程度。
-    简单实现：比较变量名在题目原文中的出现情况，给出一个 0~1 的得分。
-    结果写入 rule_validations 表，validation_type='consistency'。
-    """
-    try:
-        user_info = g.current_user if hasattr(g, 'current_user') else None
-        if not user_info:
-            return jsonify({'success': False, 'message': '未登录或会话已失效'}), 401
-        role = user_info.get('role', 'teacher')
-        try:
-            user_id = int(user_info.get('id', 0))
-        except (TypeError, ValueError):
-            user_id = None
-
-        standard_rule = rule_db.get_rule(problem_id)
-        if not standard_rule:
-            return jsonify({'success': False, 'message': '未找到该题目的规则 JSON'}), 404
-
-        from db import query_helpers as _qh
-        problem_text = _qh.get_latest_parsing_input(problem_id) or standard_rule.get('description') or ''
-        if not problem_text:
-            return jsonify({'success': False, 'message': '未找到题目原文，无法进行一致性校验'}), 400
-
-        input_format = _as_dict(standard_rule.get('inputFormat'))
-        vars_list = input_format.get('variables') or []
-
-        text_lower = problem_text.lower()
-        total_vars = 0
-        mentioned = 0
-        for v in vars_list:
-            name = (v.get('name') or '').strip()
-            if not name:
-                continue
-            total_vars += 1
-            if name.lower() in text_lower or f'`{name}`'.lower() in text_lower:
-                mentioned += 1
-
-        if total_vars == 0:
-            score_raw = 0.5
-        else:
-            ratio = mentioned / total_vars
-            score_raw = 0.4 + 0.6 * ratio
-
-        score = round(score_raw, 2)
-        if score >= 0.75:
-            status = 'passed'
-            summary = f'规则与题目原文在变量层面高度一致：{mentioned}/{total_vars} 个变量在原文中有明确提及。'
-        elif score >= 0.5:
-            status = 'warning'
-            summary = f'规则与题目原文在变量层面部分一致：{mentioned}/{total_vars} 个变量在原文中被提及，建议人工检查未提及变量。'
-        else:
-            status = 'failed'
-            summary = f'规则与题目原文的一致性较差：仅 {mentioned}/{total_vars} 个变量在原文中有明确提及，请重点检查规则定义是否遗漏或命名不一致。'
-
-        suggestions = []
-        if total_vars > 0 and mentioned < total_vars:
-            suggestions.append('请检查未在题目原文中出现的变量名，确认是否命名不一致或规则中多出无关变量。')
-        if total_vars == 0:
-            suggestions.append('规则中尚未识别任何变量，请先完善输入格式后再进行一致性校验。')
-
-        latest_version_id = query_helpers.get_latest_rule_version_id(problem_id)
-        from db import extra_queries as _extra_q
-        vid = _extra_q.create_validation(
-            problem_id=problem_id,
-            rule_version_id=latest_version_id,
-            validation_type='consistency',
-            status=status,
-            score=score,
-            result_summary=summary,
-            result_details={
-                'total_variables': total_vars,
-                'mentioned_variables': mentioned,
-            },
-            suggestions=suggestions,
-            validated_by=user_id,
-        )
-
-        if latest_version_id and vid:
-            query_helpers.update_rule_version_validation_status(latest_version_id, status)
-
-        log_operation(
-            'validate_consistency',
-            'problem',
-            problem_id,
-            200,
-            {
-                'problem_id': problem_id,
-                'validation_type': 'consistency',
-                'status': status,
-                'score': score,
-            },
-        )
-
-        return jsonify({
-            'success': True,
-            'data': {
-                'id': vid,
-                'problem_id': problem_id,
-                'rule_version_id': latest_version_id,
-                'validation_type': 'consistency',
-                'status': status,
-                'score': score,
-                'summary': summary,
-            }
-        })
-    except Exception as e:
-        import traceback
-        print(f"规则一致性校验异常: {traceback.format_exc()}")
-        return jsonify({'success': False, 'message': f'规则一致性校验失败: {str(e)}'}), 500
-
-
 @app.route('/api/problems/<int:problem_id>/validate-llm', methods=['POST'])
 @require_token
 def validate_problem_llm(problem_id: int):
@@ -2360,6 +2298,12 @@ def validate_problem_llm(problem_id: int):
         score = float(result['score'])
         summary = result['result_summary']
         suggestions = result.get('suggestions') or []
+        if status == 'failed':
+            return jsonify({
+                'success': False,
+                'message': summary,
+                'data': result,
+            }), 502
 
         latest_version_id = query_helpers.get_latest_rule_version_id(problem_id)
         from db import extra_queries as _extra_q
@@ -2444,6 +2388,7 @@ def validate_problem_similarity(problem_id: int):
             details = {
                 'other_problem_id': other_id,
                 'other_title': item.get('title', ''),
+                'algorithm': 'cosine_structure_vector',
             }
             similar_pairs.append((other_id, score, details))
             from db import extra_queries as _eq
@@ -2456,10 +2401,10 @@ def validate_problem_similarity(problem_id: int):
         similar_pairs.sort(key=lambda x: x[1], reverse=True)
         max_score = similar_pairs[0][1] if similar_pairs else 0.0
         count = len(similar_pairs)
-        if max_score >= 0.8:
+        if max_score >= 0.85:
             status = 'warning'
             summary = f'与 {count} 道题目进行了结构相似度比对，最高相似度 {max_score:.2%}，存在高度相似规则，请确认是否重复或可复用。'
-        elif max_score >= 0.5:
+        elif max_score >= 0.65:
             status = 'warning'
             summary = f'与 {count} 道题目进行了结构相似度比对，最高相似度 {max_score:.2%}。'
         else:
@@ -2476,7 +2421,13 @@ def validate_problem_similarity(problem_id: int):
             status=status,
             score=round(score_val, 2),
             result_summary=summary,
-            result_details={'similar_count': count, 'max_similarity': max_score, 'pairs': [p[:2] for p in similar_pairs[:10]]},
+            result_details={
+                'algorithm': 'cosine_structure_vector',
+                'thresholds': {'high': 0.85, 'medium': 0.65},
+                'similar_count': count,
+                'max_similarity': max_score,
+                'pairs': [p[:2] for p in similar_pairs[:10]],
+            },
             suggestions=['可前往「相似题目」列表查看并对比具体题目。'] if similar_pairs else None,
             validated_by=user_id,
         )
@@ -3352,10 +3303,6 @@ def delete_problem(problem_id):
             'message': f'删除失败(stage={stage}): {str(e)}'
         }), 500
 
-
-# 注：原 /api/statistics 返回的是与「测试用例数据」相关的占位统计，
-# 本系统不生成测试用例数据，统计接口现统一由 /api/dashboard/statistics
-# 提供（仅围绕题目 / 规则 / 校验 / 学科 / 章节）。
 
 
 @app.route('/api/my-drafts')

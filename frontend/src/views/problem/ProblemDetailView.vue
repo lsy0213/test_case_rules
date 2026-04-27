@@ -306,15 +306,6 @@
               <el-button
                 type="success"
                 size="small"
-                :loading="consistencyValidating"
-                :icon="Link"
-                @click="runConsistencyValidation"
-              >
-                一致性校验
-              </el-button>
-              <el-button
-                type="success"
-                size="small"
                 plain
                 :loading="similarityValidating"
                 :icon="Collection"
@@ -1044,7 +1035,6 @@ const conflictValidating = ref(false);
 const validations = ref([]);
 const loadingValidations = ref(false);
 const similarityValidating = ref(false);
-const consistencyValidating = ref(false);
 const llmValidating = ref(false);
 const similarities = ref([]);
 const loadingSimilarities = ref(false);
@@ -1106,7 +1096,6 @@ const titleInputRef = ref(null);
 const validationTypeMap = {
   completeness: '完整性',
   conflict: '冲突',
-  consistency: '一致性',
   similarity: '相似度',
   llm: '大模型辅助',
 };
@@ -1863,36 +1852,6 @@ async function runConflictValidation() {
     ElMessage.error(err.response?.data?.message || '冲突检测失败或网络错误');
   } finally {
     conflictValidating.value = false;
-  }
-}
-
-async function runConsistencyValidation() {
-  if (!problemId.value) return;
-  try {
-    consistencyValidating.value = true;
-    const resp = await http.post(`/api/problems/${problemId.value}/validate-consistency`);
-    if (resp.data && resp.data.success) {
-      const data = resp.data.data || {};
-      ElMessage.success(
-        `一致性校验完成，状态：${data.status || '未知'}，得分：${
-          data.score != null ? data.score.toFixed(2) : '—'
-        }`,
-      );
-      if (activeTab.value === 'versions') {
-        await loadVersions();
-      }
-      await loadValidations();
-      if (data.id) {
-        router.push({ name: 'validationReport', params: { id: data.id } });
-      }
-    } else {
-      ElMessage.error(resp.data?.message || '一致性校验失败');
-    }
-  } catch (err) {
-    console.error(err);
-    ElMessage.error(err.response?.data?.message || '一致性校验失败或网络错误');
-  } finally {
-    consistencyValidating.value = false;
   }
 }
 
